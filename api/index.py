@@ -7,6 +7,11 @@ import requests
 from flask import Flask, request, jsonify, render_template, Response
 from PIL import Image
 
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
 app = Flask(__name__, template_folder="../templates")
 
 
@@ -33,37 +38,8 @@ WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
 
-INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
-DEFAULT_VISITOR = "Cgtoa3F4cjNaS0FFMiigpcisBg%3D%3D"
-CLIENT_VER = "2.20241120.01.00"
 
-# Ưu tiên proxy nhanh nhất trước (codetabs thường nhanh nhất)
-CORS_PROXIES_POST = [
-    "https://api.codetabs.com/v1/proxy?quest={}",
-    "https://api.allorigins.win/raw?url={}",
-    "https://corsproxy.io/?url={}",
-]
-CORS_PROXIES_GET = [
-    "https://api.codetabs.com/v1/proxy?quest={}",
-    "https://api.allorigins.win/raw?url={}",
-    "https://corsproxy.io/?url={}",
-]
-
-# Budget cứng cho toàn bộ /api/search (phải < 10s của Hobby)
-SEARCH_BUDGET = 7.0
-
-
-def new_session():
-    s = requests.Session()
-    s.headers.update({"User-Agent": WEB_UA,
-                      "Accept-Language": "en-US,en;q=0.9"})
-    s.cookies.set("CONSENT", "YES+cb.20210328-17-p0.en+FX+000",
-                  domain=".youtube.com")
-    s.cookies.set("SOCS", "CAI", domain=".youtube.com")
-    s.cookies.set("PREF", "hl=en&gl=US", domain=".youtube.com")
-    return s
-
-
+# ---------- State ----------
 def make_state(payload):
     raw = json.dumps(payload, separators=(",", ":")).encode()
     sig = hmac.new(SECRET, raw, hashlib.sha256).digest()[:16]
@@ -83,233 +59,265 @@ def read_state(token):
         return {}
 
 
-# ---------- Player body / headers ----------
-def build_player_body(vid):
-    return {
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": CLIENT_VER,
-                "hl": "en", "gl": "US",
-                "visitorData": DEFAULT_VISITOR,
-            },
-            "user": {"lockedSafetyMode": False},
-            "request": {"useSsl": True},
+# ==================== 1) yt-dlp ====================
+def fetch_via_ytdlp(vid):
+    if yt_dlp is None:
+        return None
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+        'noplaylist': True,
+        'nocheckcertificate': True,
+        'cachedir': False,
+        'noprogress': True,
+        'socket_timeout': 6,
+        'format': 'worst[ext=mp4]/worst[height<=360]/worst',
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['android', 'ios',
+                                  'tv_embedded', 'web_creator',
+                                  'mweb'],
+                'player_skip': ['configs'],
+            }
         },
-        "videoId": vid,
-        "contentCheckOk": True, "racyCheckOk": True,
     }
-
-
-def build_player_headers():
-    return {
-        "Content-Type": "application/json",
-        "User-Agent": WEB_UA,
-        "X-YouTube-Client-Name": "1",
-        "X-YouTube-Client-Version": CLIENT_VER,
-        "X-Goog-Visitor-Id": DEFAULT_VISITOR,
-        "Origin": "https://www.youtube.com",
-        "Referer": "https://www.youtube.com/",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-
-# ---------- 1 request = 1 proxy ----------
-def _try_proxy_post(vid, tpl, timeout):
-    """POST /youtubei/v1/player qua proxy. Return player_json hoặc None."""
     try:
-        url = (f"https://www.youtube.com/youtubei/v1/player"
-               f"?key={INNERTUBE_KEY}&prettyPrint=false")
-        enc = quote(url, safe="")
-        r = requests.post(tpl.format(enc),
-                          json=build_player_body(vid),
-                          headers=build_player_headers(),
-                          timeout=min(timeout, 5.0))
-        if r.status_code == 200:
-            try:
-                j = r.json()
-                if isinstance(j, dict) and j.get("videoDetails"):
-                    return j
-            except Exception:
-                pass
-        app.logger.info("proxy_post %s -> HTTP %s len=%s",
-                        tpl.split("/")[2], r.status_code, len(r.text))
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                f"https://www.youtube.com/watch?v={vid}",
+                download=False)
+        stream_url = info.get('url')
+        if not stream_url and info.get('requested_formats'):
+            stream_url = info['requested_formats'][0].get('url')
+        if not stream_url:
+            for f in (info.get('formats') or []):
+                if f.get('url'):
+                    stream_url = f['url']
+                    break
+        if not stream_url:
+            return None
+        return {
+            "ok": True,
+            "source": "ytdlp",
+            "title": info.get('title', 'Unknown'),
+            "duration": int(info.get('duration') or 0),
+            "stream_url": stream_url,
+            "storyboards": [],
+            "thumb": None,
+        }
     except Exception as e:
-        app.logger.info("proxy_post %s err: %s",
-                        tpl.split("/")[2], e)
-    return None
-
-
-def _try_proxy_pbj(vid, tpl, timeout):
-    """GET youtube.com/watch?v=X&pbj=1 qua proxy. Return player_json hoặc None."""
-    try:
-        url = (f"https://www.youtube.com/watch?v={vid}"
-               f"&pbj=1&hl=en&gl=US")
-        enc = quote(url, safe="")
-        r = requests.get(tpl.format(enc),
-                         headers={"User-Agent": WEB_UA,
-                                  "Accept": "application/json, */*"},
-                         timeout=min(timeout, 5.0))
-        if r.status_code == 200 and len(r.text) > 2000:
-            try:
-                data = json.loads(r.text)
-            except Exception:
-                return None
-            if isinstance(data, list):
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    pr = item.get("playerResponse")
-                    if isinstance(pr, dict) and pr.get("videoDetails"):
-                        return pr
-                    plr = item.get("player") or {}
-                    if isinstance(plr, dict):
-                        pr2 = plr.get("response")
-                        if isinstance(pr2, dict) and pr2.get("videoDetails"):
-                            return pr2
-    except Exception as e:
-        app.logger.info("proxy_pbj %s err: %s",
-                        tpl.split("/")[2], e)
-    return None
-
-
-# ---------- Extract ----------
-def extract_stream_url(pj):
-    st = pj.get("streamingData") or {}
-    formats = (st.get("formats") or []) + \
-              (st.get("adaptiveFormats") or [])
-    if not formats:
+        app.logger.warning("ytdlp err: %s", str(e)[:200])
         return None
-    for it in (18, 22, 160, 133, 134, 135):
-        for f in formats:
-            try:
-                if int(f.get("itag", 0) or 0) == it and f.get("url"):
-                    return f["url"]
-            except Exception:
-                pass
-    mp4 = [f for f in formats
-           if "video/mp4" in (f.get("mimeType") or "") and f.get("url")]
-    if mp4:
-        mp4.sort(key=lambda f: int(f.get("height") or 999))
-        return mp4[0]["url"]
-    for f in formats:
-        if f.get("url"):
-            return f["url"]
-    return None
 
 
-def extract_storyboards(pj):
+# ==================== 2) Invidious dynamic ====================
+_INV_CACHE = {"list": None, "ts": 0}
+
+
+def get_invidious_instances():
+    now = time.time()
+    if _INV_CACHE["list"] and now - _INV_CACHE["ts"] < 1800:
+        return _INV_CACHE["list"]
+    instances = []
     try:
-        spec = (pj.get("storyboards") or {}) \
-            .get("playerStoryboardSpecRenderer", {}).get("spec")
-        if not spec:
-            return []
-        parts = spec.split("|")
-        base = parts[0]
-        out = []
-        for i, part in enumerate(parts[1:]):
-            if not part:
+        r = requests.get("https://api.invidious.io/instances.json",
+                        timeout=3, headers={"User-Agent": "Mozilla/5.0"})
+        data = r.json()
+        for name, info in data:
+            if (isinstance(info, dict)
+                    and info.get("api_allowed")
+                    and info.get("type") == "https"):
+                uri = info.get("uri")
+                if uri and uri not in instances:
+                    instances.append(uri)
+    except Exception as e:
+        app.logger.warning("invidious list err: %s", e)
+
+    if not instances:
+        instances = [
+            "https://yewtu.be",
+            "https://invidious.nerdvpn.de",
+            "https://invidious.privacyredirect.com",
+            "https://iv.melmac.space",
+            "https://invidious.f5.si",
+        ]
+    _INV_CACHE["list"] = instances[:8]
+    _INV_CACHE["ts"] = now
+    return _INV_CACHE["list"]
+
+
+def _try_invidious(inst, vid):
+    try:
+        r = requests.get(f"{inst}/api/v1/videos/{vid}",
+                        timeout=4, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            return None
+        j = r.json()
+        if not j.get('title') or j.get('error'):
+            return None
+
+        # Stream URL
+        stream_url = None
+        for f in ((j.get('formatStreams') or [])
+                  + (j.get('adaptiveFormats') or [])):
+            if f.get('url'):
+                if str(f.get('itag')) == '18':
+                    stream_url = f['url']
+                    break
+                if stream_url is None:
+                    stream_url = f['url']
+
+        # Storyboards (Invidious template URL có sẵn $L / $N)
+        storyboards = []
+        for sb in (j.get('storyboards') or []):
+            tpl = sb.get('templateUrl')
+            if not tpl:
                 continue
-            f = part.split("#")
-            if len(f) < 8:
-                continue
-            try:
-                out.append({
-                    "level": i, "w": int(f[0]), "h": int(f[1]),
-                    "count": int(f[2]), "cols": int(f[3]),
-                    "rows": int(f[4]), "interval": int(f[5]),
-                    "name": f[6], "sig": f[7], "base": base,
-                })
-            except Exception:
-                continue
-        return out
+            if '?' in tpl:
+                base, sig = tpl.split('?', 1)
+            else:
+                base, sig = tpl, ''
+            storyboards.append({
+                "level": len(storyboards),
+                "w": sb.get('width', 160),
+                "h": sb.get('height', 90),
+                "count": sb.get('count', 100),
+                "cols": sb.get('columns', 5),
+                "rows": sb.get('rows', 5),
+                "interval": sb.get('interval', 2000),
+                "name": "sb",
+                "sig": sig,
+                "base": base,
+            })
+
+        thumb = None
+        thumbs = j.get('videoThumbnails') or []
+        if thumbs:
+            thumb = thumbs[0].get('url')
+
+        return {
+            "ok": True,
+            "source": f"invidious:{inst.split('//')[1]}",
+            "title": j.get('title', 'Unknown'),
+            "duration": int(j.get('lengthSeconds') or 0),
+            "stream_url": stream_url,
+            "storyboards": storyboards,
+            "thumb": thumb,
+        }
     except Exception:
-        return []
-
-
-def process_player(pj, source):
-    """Return dict nếu player có data dùng được, None nếu không."""
-    details = pj.get("videoDetails") or {}
-    sb = extract_storyboards(pj)
-    stream = extract_stream_url(pj)
-    if not sb and not stream:
         return None
-    return {
-        "ok": True,
-        "source": source,
-        "title": details.get("title", "Unknown"),
-        "duration": int(details.get("lengthSeconds") or 0),
-        "stream_url": stream,
-        "storyboards": sb,
-    }
 
 
-# ---------- RACE tất cả proxy song song ----------
-def fetch_video_data(vid, budget=SEARCH_BUDGET):
-    """
-    Race TẤT CẢ proxy cùng lúc. First valid result wins.
-    Budget cứng = 7s (an toàn cho Hobby 10s).
-    """
+def fetch_via_invidious(vid, budget=6.0):
+    instances = get_invidious_instances()
+    if not instances:
+        return None
     start = time.time()
-
-    def rem():
-        return max(0.5, budget - (time.time() - start))
-
-    tasks = {}
-    for i, tpl in enumerate(CORS_PROXIES_POST):
-        name = f"post_{i}_{tpl.split('/')[2]}"
-        tasks[name] = (lambda t=tpl: _try_proxy_post(vid, t, rem()))
-    for i, tpl in enumerate(CORS_PROXIES_GET):
-        name = f"pbj_{i}_{tpl.split('/')[2]}"
-        tasks[name] = (lambda t=tpl: _try_proxy_pbj(vid, t, rem()))
-
-    attempts = {}
-    winner = None
-    winner_name = None
-
-    with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
-        futures = {ex.submit(fn): name for name, fn in tasks.items()}
+    with ThreadPoolExecutor(max_workers=len(instances)) as ex:
+        futures = {ex.submit(_try_invidious, inst, vid): inst
+                   for inst in instances}
         try:
             for fut in as_completed(futures, timeout=budget):
-                name = futures[fut]
-                try:
-                    pj = fut.result(timeout=0.05)
-                except Exception as e:
-                    attempts[name] = f"exc:{str(e)[:60]}"
-                    continue
-                if pj is None:
-                    attempts[name] = "no_player"
-                    continue
-                data = process_player(pj, name)
-                if data:
-                    winner = data
-                    winner_name = name
+                res = fut.result()
+                if res:
                     for f in futures:
                         if not f.done():
                             f.cancel()
+                    return res
+                if time.time() - start > budget:
                     break
-                else:
-                    attempts[name] = "no_sb_stream"
-                if rem() <= 0.5:
-                    break
-        except Exception as e:
-            attempts["_race"] = f"timeout:{str(e)[:60]}"
+        except Exception:
+            pass
+    return None
 
-    if winner:
-        app.logger.info("winner=%s after %.2fs",
-                        winner_name, time.time() - start)
-        return winner
+
+# ==================== 3) Thumbnail fallback ====================
+def fetch_thumbnail_only(vid):
+    for q in ("maxresdefault", "sddefault", "hqdefault", "mqdefault"):
+        url = f"https://i.ytimg.com/vi/{vid}/{q}.jpg"
+        try:
+            r = requests.head(url, timeout=3,
+                            headers={"User-Agent": WEB_UA})
+            if r.status_code == 200:
+                return {
+                    "ok": True,
+                    "source": "thumbnail",
+                    "title": f"Video {vid}",
+                    "duration": 0,
+                    "stream_url": None,
+                    "storyboards": [],
+                    "thumb": url,
+                }
+        except Exception:
+            pass
+    return None
+
+
+# ==================== 4) oEmbed (kiểm tra video tồn tại) ====================
+def oembed_title(vid):
+    try:
+        r = requests.get(
+            f"https://www.youtube.com/oembed?format=json"
+            f"&url=https://www.youtube.com/watch?v={vid}",
+            timeout=4, headers={"User-Agent": WEB_UA})
+        if r.status_code == 200:
+            return r.json().get('title')
+    except Exception:
+        pass
+    return None
+
+
+# ==================== Tổng hợp ====================
+def fetch_video_data(vid, budget=8.0):
+    start = time.time()
+    attempts = {}
+
+    # 1) yt-dlp
+    if yt_dlp:
+        try:
+            r = fetch_via_ytdlp(vid)
+            if r:
+                r["elapsed"] = round(time.time() - start, 2)
+                return r
+            attempts["ytdlp"] = "fail"
+        except Exception as e:
+            attempts["ytdlp"] = str(e)[:120]
+    else:
+        attempts["ytdlp"] = "not_installed"
+
+    # 2) Invidious
+    remaining = max(2.0, budget - (time.time() - start))
+    try:
+        r = fetch_via_invidious(vid, budget=remaining)
+        if r:
+            r["elapsed"] = round(time.time() - start, 2)
+            return r
+        attempts["invidious"] = "all_instances_fail"
+    except Exception as e:
+        attempts["invidious"] = str(e)[:120]
+
+    # 3) oEmbed để xác nhận video tồn tại
+    title_o = oembed_title(vid)
+    attempts["oembed_title"] = title_o or "fail"
+
+    # 4) Thumbnail (luôn thành công)
+    r = fetch_thumbnail_only(vid)
+    if r:
+        if title_o:
+            r["title"] = title_o
+        r["elapsed"] = round(time.time() - start, 2)
+        return r
 
     return {
         "ok": False,
         "code": "ALL_FAILED",
-        "error": (f"Tất cả {len(tasks)} proxy fail/timeout trong "
-                  f"{budget:.0f}s. Thử lại sau 30s."),
+        "error": "Không lấy được dữ liệu video.",
         "attempts": attempts,
     }
 
 
-# ---------- Storyboard frame (rất nhanh, CDN i.ytimg.com) ----------
+# ==================== Storyboard frame ====================
 def storyboard_extract_frame(level, t_seconds):
     try:
         interval = level["interval"] / 1000.0
@@ -324,8 +332,8 @@ def storyboard_extract_frame(level, t_seconds):
                .replace("$L", str(level["level"]))
                .replace("$N", str(idx // per_sheet)))
         if level["sig"]:
-            url = f"{url}?sqp={quote(level['sig'])}"
-        r = requests.get(url, timeout=5, headers={"User-Agent": WEB_UA})
+            url = f"{url}?{level['sig']}"
+        r = requests.get(url, timeout=6, headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
         left, top = col * level["w"], row * level["h"]
@@ -340,6 +348,21 @@ def storyboard_extract_frame(level, t_seconds):
         return None
 
 
+def thumbnail_to_frame(thumb_url):
+    try:
+        r = requests.get(thumb_url, timeout=6,
+                        headers={"User-Agent": WEB_UA})
+        r.raise_for_status()
+        img = Image.open(io.BytesIO(r.content)).convert("RGB")
+        img = img.resize((320, 240), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=72, optimize=True)
+        return buf.getvalue()
+    except Exception as e:
+        app.logger.warning("thumbnail err: %s", e)
+        return None
+
+
 def get_video_id(text):
     text = text.strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
@@ -349,7 +372,7 @@ def get_video_id(text):
     return m.group(1) if m else None
 
 
-# ---------- Routes ----------
+# ==================== Routes ====================
 @app.route("/")
 @app.route("/index.html")
 def index():
@@ -359,19 +382,20 @@ def index():
 @app.route("/_ping")
 @app.route("/api/_ping")
 def ping():
-    return jsonify({"ok": True, "msg": "alive", "ts": int(time.time())})
+    return jsonify({"ok": True, "msg": "alive",
+                    "ytdlp_loaded": yt_dlp is not None,
+                    "ts": int(time.time())})
 
 
 @app.route("/api/_debug")
 @app.route("/_debug")
 def api_debug():
-    """Chạy fetch_video_data và trả chi tiết attempts."""
     vid = request.args.get("v", "eUMl-SOk7Yk")
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
         return jsonify({"ok": False, "error": "invalid video id"}), 400
     t0 = time.time()
     result = fetch_video_data(vid)
-    result["elapsed"] = round(time.time() - t0, 2)
+    result["total_elapsed"] = round(time.time() - t0, 2)
     return jsonify(result)
 
 
@@ -381,15 +405,10 @@ def api_search():
     q = request.args.get("q", "").strip()
     if not q:
         return jsonify({"ok": False, "error": "Thiếu q"}), 400
-
     video_id = get_video_id(q)
     if not video_id:
-        return jsonify({
-            "ok": False,
-            "error": ("Dán URL YouTube trực tiếp "
-                      "(VD: https://youtu.be/xxx). "
-                      "Tên video không hỗ trợ để tránh timeout."),
-        }), 400
+        return jsonify({"ok": False,
+                        "error": "Dán URL YouTube trực tiếp."}), 400
 
     data = fetch_video_data(video_id)
     if not data.get("ok"):
@@ -416,7 +435,9 @@ def api_search():
 
     token = make_state({
         "v": video_id, "t": data["title"], "d": data["duration"],
-        "s": data.get("stream_url") or "", "sb": sb_info,
+        "s": data.get("stream_url") or "",
+        "sb": sb_info,
+        "thumb": data.get("thumb") or "",
         "ts": int(time.time()),
     })
 
@@ -427,7 +448,9 @@ def api_search():
         "duration": data["duration"],
         "has_stream": bool(data.get("stream_url")),
         "has_storyboard": bool(sb_info),
+        "has_thumbnail": bool(data.get("thumb")),
         "source": data.get("source"),
+        "elapsed": data.get("elapsed"),
         "state": token,
     })
 
@@ -440,28 +463,36 @@ def api_frame():
         t_sec = max(0.0, float(request.args.get("t", "0")))
     except ValueError:
         t_sec = 0.0
-
     payload = read_state(token)
     if not payload:
         return jsonify({"ok": False, "error": "State không hợp lệ"}), 400
 
     sb_info = payload.get("sb")
-    if not sb_info or not sb_info.get("levels"):
-        return jsonify({"ok": False,
-                        "error": "Video không có storyboard"}), 502
+    thumb = payload.get("thumb") or ""
 
-    lvls = sb_info["levels"]
-    target = next((L for L in lvls
-                   if L["level"] == sb_info.get("level")), lvls[0])
-    img = storyboard_extract_frame(target, t_sec)
-    if img is None:
-        return jsonify({"ok": False,
-                        "error": "Storyboard frame fail"}), 502
+    # 1) Storyboard
+    if sb_info and sb_info.get("levels"):
+        lvls = sb_info["levels"]
+        target = next((L for L in lvls
+                       if L["level"] == sb_info.get("level")), lvls[0])
+        img = storyboard_extract_frame(target, t_sec)
+        if img:
+            resp = Response(img, mimetype="image/jpeg")
+            resp.headers["X-Frame-Source"] = "storyboard"
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
 
-    resp = Response(img, mimetype="image/jpeg")
-    resp.headers["X-Frame-Source"] = "storyboard"
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
+    # 2) Thumbnail
+    if thumb:
+        img = thumbnail_to_frame(thumb)
+        if img:
+            resp = Response(img, mimetype="image/jpeg")
+            resp.headers["X-Frame-Source"] = "thumbnail"
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+    return jsonify({"ok": False,
+                    "error": "Không tạo được frame"}), 502
 
 
 if __name__ == "__main__":
