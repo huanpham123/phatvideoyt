@@ -16,6 +16,26 @@ from PIL import Image
 
 app = Flask(__name__, template_folder="../templates")
 
+# ============================================================
+#  QUAN TRỌNG: Vercel gọi file này qua path /api/index
+#  → PATH_INFO có thể là "/api/index/api/search"
+#  → hoặc "/api/index" (khi user gọi /api/search thì Vercel
+#    rewrite nội bộ, nhưng với cấu hình auto-route thì KHÔNG).
+#  → Ta chuẩn hóa path: bỏ prefix /api/index để Flask match.
+# ============================================================
+@app.before_request
+def _normalize_path():
+    p = request.path or "/"
+    # Nếu path bắt đầu bằng /api/index → strip
+    for prefix in ("/api/index", "/api/index.py"):
+        if p == prefix or p.startswith(prefix + "/"):
+            rest = p[len(prefix):]
+            if not rest:
+                rest = "/"
+            request.environ["PATH_INFO"] = rest
+            return
+
+
 SECRET = os.environ.get("STATE_SECRET",
                         "esp32-yt-tft-secret-key-2024").encode()
 
@@ -23,8 +43,6 @@ WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
 
-# Thứ tự client: WEB (không cần visitorData) → WEB_EMBEDDED → TVHTML5
-# → ANDROID (không phải VR) → IOS
 CLIENTS = [
     {
         "name": "WEB",
@@ -356,11 +374,22 @@ def get_video_id(text: str) -> str | None:
 
 
 @app.route("/")
+@app.route("/index.html")
 def index():
     return render_template("index.html")
 
 
+@app.route("/_health")
+@app.route("/api/_health")
+def health():
+    return jsonify({"ok": True, "msg": "Flask reachable",
+                    "path": request.path,
+                    "original": request.environ.get(
+                        "PATH_INFO", "")})
+
+
 @app.route("/api/search")
+@app.route("/search")  # alias khi bị strip /api
 def api_search():
     q = request.args.get("q", "").strip()
     if not q:
@@ -391,10 +420,9 @@ def api_search():
     if pj is None:
         return jsonify({
             "ok": False,
-            "error": ("YouTube từ chối mọi client (đã thử WEB, "
-                      "WEB_EMBEDDED, TVHTML5, ANDROID, IOS). "
-                      "IP Vercel có thể đang bị chặn, thử lại sau 1–2 "
-                      "phút hoặc đổi region deployment."),
+            "error": ("YouTube từ chối mọi client (WEB, WEB_EMBEDDED, "
+                      "TVHTML5, ANDROID, IOS). IP Vercel có thể đang bị "
+                      "chặn, thử lại sau 1–2 phút."),
             "video_id": video_id,
         }), 502
 
@@ -442,6 +470,7 @@ def api_search():
 
 
 @app.route("/api/frame")
+@app.route("/frame")
 def api_frame():
     token = request.args.get("state", "")
     try:
@@ -458,7 +487,6 @@ def api_frame():
     img_bytes = None
     source = ""
 
-    # Storyboard trước — nhanh, không cần FFmpeg
     if sb_info and sb_info.get("levels"):
         lvls = sb_info["levels"]
         target = next((L for L in lvls
@@ -480,6 +508,20 @@ def api_frame():
     resp.headers["X-Frame-Source"] = source
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+# ---------- Debug ----------
+@app.route("/_routes")
+def _routes():
+    return jsonify({
+        "rules": [
+            {"rule": r.rule, "endpoint": r.endpoint,
+             "methods": sorted(r.methods)}
+            for r in app.url_map.iter_rules()
+        ],
+        "request_path": request.path,
+        "request_environ_path": request.environ.get("PATH_INFO"),
+    })
 
 
 if __name__ == "__main__":
