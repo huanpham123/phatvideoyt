@@ -42,12 +42,12 @@ WORKER_URL = os.environ.get(
     "https://yt-relay.huankk683.workers.dev/?url={}"
 )
 
+# Tự động lấy proxy từ biến môi trường Render, nếu không có thì dùng mặc định
+YT_PROXY = os.environ.get("YT_PROXY", "http://isrfwekg:2cvgxku9xz8g@45.38.107.97:6014")
+
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
-
-INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
-CLIENT_VER = "2.20241120.01.00"
 
 
 # ============ STATE ============
@@ -70,11 +70,13 @@ def read_state(t):
         return {}
 
 
-# ============ RELAY ============
-def relay_get(url, timeout=10):
+# ============ RELAY QUA CLOUDFLARE WORKER ============
+def relay_get(url, timeout=15):
+    proxies = {"http": YT_PROXY, "https": YT_PROXY} if YT_PROXY else None
     try:
         r = requests.get(WORKER_URL.format(quote(url, safe="")),
                          timeout=timeout,
+                         proxies=proxies,
                          headers={"User-Agent": WEB_UA})
         return r
     except Exception as e:
@@ -202,14 +204,14 @@ def _build_result(pj, source):
     }
 
 
-# ============ STRATEGY 1: yt-dlp (no cookies) ============
+# ============ STRATEGY 1: yt-dlp (DÙNG PROXY) ============
 def try_ytdlp(vid):
     if yt_dlp is None:
         return None, "ytdlp_not_installed"
     opts = {
         'quiet': True, 'no_warnings': True, 'skip_download': True,
         'noplaylist': True, 'nocheckcertificate': True,
-        'cachedir': False, 'noprogress': True, 'socket_timeout': 8,
+        'cachedir': False, 'noprogress': True, 'socket_timeout': 15,
         'format': 'worst[ext=mp4][height<=360]/worst[ext=mp4]/worst',
         'extractor_args': {
             'youtube': {
@@ -224,6 +226,11 @@ def try_ytdlp(vid):
             'Accept-Language': 'en-US,en;q=0.9',
         },
     }
+    
+    # Bơm Proxy vào yt-dlp
+    if YT_PROXY:
+        opts['proxy'] = YT_PROXY
+        
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(
@@ -244,7 +251,7 @@ def try_ytdlp(vid):
         return None, "no_stream_url"
 
     return {
-        "ok": True, "source": "ytdlp",
+        "ok": True, "source": "ytdlp_proxy",
         "title": info.get('title', 'Unknown'),
         "duration": int(info.get('duration') or 0),
         "stream_url": stream_url,
@@ -280,7 +287,7 @@ def _extract_sb_from_ytdlp_info(info):
 def try_watch_page(vid):
     url = (f"https://www.youtube.com/watch?v={vid}"
            f"&hl=en&gl=US&bpctr=9999999999&has_verified=1")
-    r = relay_get(url, timeout=12)
+    r = relay_get(url, timeout=15)
     if not r:
         return None, "no_response"
     if r.status_code != 200:
@@ -294,7 +301,7 @@ def try_watch_page(vid):
 
 def try_pbj(vid):
     url = f"https://www.youtube.com/watch?v={vid}&pbj=1&hl=en&gl=US"
-    r = relay_get(url, timeout=10)
+    r = relay_get(url, timeout=15)
     if not r:
         return None, "no_response"
     if r.status_code != 200:
@@ -316,7 +323,7 @@ def try_pbj(vid):
 
 def try_embed(vid):
     url = f"https://www.youtube.com/embed/{vid}?hl=en&gl=US"
-    r = relay_get(url, timeout=10)
+    r = relay_get(url, timeout=15)
     if not r:
         return None, "no_response"
     if r.status_code != 200:
@@ -330,7 +337,6 @@ def try_embed(vid):
 
 # ============ FFMPEG ============
 def ffmpeg_path():
-    """Render có ffmpeg system, fallback imageio-ffmpeg nếu có."""
     ff = shutil.which("ffmpeg")
     if ff:
         return ff
@@ -386,7 +392,7 @@ def storyboard_extract_frame(level, t_seconds):
                .replace("$N", str(idx // per_sheet)))
         if level["sig"]:
             url = f"{url}?sqp={quote(level['sig'])}"
-        r = requests.get(url, timeout=6, headers={"User-Agent": WEB_UA})
+        r = requests.get(url, timeout=10, headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
         left, top = col * level["w"], row * level["h"]
@@ -415,7 +421,7 @@ def fetch_thumbnail_multi(vid):
     def check(item):
         k, u = item
         try:
-            r = requests.head(u, timeout=3,
+            r = requests.head(u, timeout=5,
                               headers={"User-Agent": WEB_UA})
             if r.status_code == 200:
                 return k, u
@@ -432,7 +438,7 @@ def fetch_thumbnail_multi(vid):
 
 def thumbnail_to_frame(url):
     try:
-        r = requests.get(url, timeout=6, headers={"User-Agent": WEB_UA})
+        r = requests.get(url, timeout=8, headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
         w, h = img.size
@@ -459,9 +465,8 @@ def fetch_video_data(vid):
     start = time.time()
     attempts = {}
 
-    # Chạy song song 4 chiến lược để giảm latency
     strategies = [
-        ("ytdlp", try_ytdlp),
+        ("ytdlp_proxy", try_ytdlp),
         ("watch_page", try_watch_page),
         ("pbj", try_pbj),
         ("embed", try_embed),
@@ -493,7 +498,6 @@ def fetch_video_data(vid):
         winner["attempts"] = attempts
         return winner
 
-    # Fallback: thumbnail
     thumbs = fetch_thumbnail_multi(vid)
     if thumbs:
         return {
@@ -537,6 +541,7 @@ def ping():
         "ytdlp_loaded": yt_dlp is not None,
         "ffmpeg": ffmpeg_path(),
         "worker_configured": "YOUR-SUBDOMAIN" not in WORKER_URL,
+        "proxy_configured": bool(YT_PROXY),
     })
 
 
