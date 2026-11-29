@@ -83,11 +83,14 @@
     display:inline-block;font-size:10px;padding:1px 6px;
     border-radius:4px;background:#1f6feb22;color:var(--accent);
     border:1px solid #1f6feb44;margin-right:4px;
+    margin-bottom:2px;
   }
   .tag.purple{background:#a371f722;color:var(--purple);
               border-color:#a371f744}
   .tag.gray{background:#8b949e22;color:var(--muted);
             border-color:#8b949e44}
+  .tag.green{background:#3fb95022;color:var(--ok);
+             border-color:#3fb95044}
   .screen{
     width:100%;aspect-ratio:4/3;background:#000;
     border-radius:8px;border:1px solid var(--border);
@@ -96,6 +99,7 @@
   }
   .screen img{
     width:100%;height:100%;object-fit:contain;display:none;
+    transition:opacity .15s ease-in-out;
   }
   .screen .placeholder{
     color:#4b5563;font-size:12px;text-align:center;padding:16px;
@@ -112,7 +116,7 @@
   .frame-source{
     font-size:10px;padding:1px 6px;border-radius:4px;
     background:#3fb95022;color:var(--ok);
-    border:1px solid #3fb95044;
+    border:1px solid #3fb95044;margin-right:6px;
   }
   .footer{
     grid-column:1/-1;text-align:center;font-size:11px;
@@ -127,7 +131,7 @@
 <header>
   <h1>ESP32 YouTube → TFT 2.8"</h1>
   <span class="badge">320×240 JPEG</span>
-  <span class="badge purple">yt-dlp · Invidious · Storyboard</span>
+  <span class="badge purple">yt-dlp · Invidious · Piped · Thumb×5</span>
 </header>
 
 <main>
@@ -250,19 +254,20 @@
   function buildSourceTags(j){
     const tags = [];
     if (j.has_stream) {
-      tags.push('<span class="tag">Stream</span>');
+      tags.push('<span class="tag green">Stream</span>');
     }
     if (j.has_storyboard) {
-      tags.push('<span class="tag">Storyboard</span>');
+      tags.push('<span class="tag green">Storyboard</span>');
     }
     if (j.has_thumbnail) {
-      tags.push('<span class="tag gray">Thumbnail</span>');
+      const n = j.thumbnail_count || 1;
+      tags.push('<span class="tag gray">Thumb×' + n + '</span>');
     }
     if (j.source) {
       tags.push('<span class="tag purple">' + j.source + '</span>');
     }
     if (j.elapsed) {
-      tags.push('<span class="tag gray">' + j.elapsed + 's</span>');
+      tags.push('<span class="tag">' + j.elapsed + 's</span>');
     }
     return tags.join('') || '—';
   }
@@ -296,22 +301,33 @@
       duration = j.duration || 0;
       curT = 0;
 
-      $('vTitle').textContent = j.title;
+      $('vTitle').textContent = j.title || 'Unknown';
       $('vId').textContent = j.video_id;
       $('vDur').textContent = (duration ? duration + 's' : 'không rõ');
       $('vSrc').innerHTML = buildSourceTags(j);
 
-      $('slider').max = Math.max(1, duration || 100);
+      $('slider').max = Math.max(1, duration || 10);
       $('slider').value = 0;
 
-      // Cảnh báo nếu chỉ có thumbnail
-      if (!j.has_storyboard && !j.has_stream && j.has_thumbnail) {
+      // Thông báo theo nguồn dữ liệu
+      const thumbCount = j.thumbnail_count || 0;
+      if (j.has_storyboard) {
+        setStatus('Đã tải video. Đang phát storyboard thật...', 'ok');
+      } else if (j.has_stream) {
+        setStatus('Đã tải video. Đang phát stream...', 'ok');
+      } else if (thumbCount >= 5) {
         setStatus(
-          'Chỉ lấy được thumbnail (YouTube chặn stream + storyboard). ' +
-          'Ảnh tĩnh, không có chuyển động. Xem /api/_debug để biết chi tiết.',
+          'Đang phát slideshow ' + thumbCount + ' khung hình ' +
+          '(YouTube chặn stream thật). Mỗi 2s đổi ảnh — ' +
+          'trông như video chuyển động chậm.',
+          'warn');
+      } else if (thumbCount >= 1) {
+        setStatus(
+          'Chỉ có ' + thumbCount + ' thumbnail. Ảnh sẽ cycle chậm. ' +
+          'Xem /api/_debug để biết tại sao YouTube chặn.',
           'warn');
       } else {
-        setStatus('Đã tải video. Đang phát...', 'ok');
+        setStatus('Đã tải video nhưng không có frame nào.', 'warn');
       }
 
       $('btnStop').disabled = false;
@@ -382,14 +398,15 @@
     await fetchFrame(curT);
     if (!playing) return;
 
-    // Nếu chỉ có thumbnail, không tăng t (vì ảnh không đổi theo t)
-    if (!duration) {
-      // Vẫn giữ "playing" để user thấy status OK, nhưng dừng loop
-      return;
+    if (duration > 0) {
+      // Có duration thật → tăng 1s/frame (video 1fps)
+      curT += 1;
+      if (curT >= duration) curT = 0;
+    } else {
+      // Không có duration → cycle 5 thumbnail (server cycle 2s/ảnh)
+      curT += 2;
+      if (curT >= 10) curT = 0;  // 5 ảnh × 2s = 10s/vòng
     }
-
-    curT += 1;
-    if (curT >= duration) curT = 0;
     timer = setTimeout(loop, 300);
   }
 
