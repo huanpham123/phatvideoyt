@@ -1,20 +1,29 @@
 import os
 import json
+import urllib.request
+import urllib.parse
 import tempfile
 import subprocess
 from flask import Flask, request, jsonify, Response, render_template
 import yt_dlp
 import imageio_ffmpeg
 
-# Xác định đường dẫn tuyệt đối tới thư mục gốc dự án (tương thích cả Local lẫn Vercel)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE_DIR = os.path.join(BASE_DIR, 'templates')
 
 app = Flask(__name__, template_folder=TEMPLATE_DIR)
 
-# Tự động chọn thư mục tạm phù hợp (Windows Temp hoặc /tmp trên Vercel)
-STATE_FILE = os.path.join(tempfile.gettempdir(), 'yt_esp32_state.json')
+TEMP_DIR = tempfile.gettempdir()
+STATE_FILE = os.path.join(TEMP_DIR, 'yt_esp32_state.json')
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
+
+# Danh sách các server Piped công cộng giúp lấy luồng video không bị YouTube chặn IP Vercel
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.projectsegfau.lt",
+    "https://pipedapi.in.projectsegfau.lt"
+]
 
 def load_state():
     if os.path.exists(STATE_FILE):
@@ -35,6 +44,74 @@ def save_state(state):
     with open(STATE_FILE, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False)
 
+def fetch_json(url, timeout=8):
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def search_via_piped(query):
+    """Tìm video và lấy link MP4 trực tiếp qua Piped API (không cần cookies)"""
+    encoded_q = urllib.parse.quote(query)
+    for base in PIPED_INSTANCES:
+        try:
+            search_data = fetch_json(f"{base}/search?q={encoded_q}&filter=videos")
+            items = search_data.get("items", [])
+            if not items:
+                continue
+
+            first = items[0]
+            video_url = first.get("url", "")
+            video_id = video_url.split("v=")[-1] if "v=" in video_url else ""
+            if not video_id:
+                continue
+
+            streams_data = fetch_json(f"{base}/streams/{video_id}")
+            video_streams = streams_data.get("videoStreams", [])
+            
+            # Chọn luồng MP4 chất lượng thấp (144p/240p/360p) để FFmpeg seek nhanh
+            mp4_streams = [
+                s for s in video_streams
+                if s.get("format") == "MPEG_4" and s.get("url")
+            ]
+            # Sắp xếp từ độ phân giải thấp đến cao
+            mp4_streams.sort(key=lambda x: int(str(x.get("quality", "999p")).replace("p", "") or 999))
+
+            if mp4_streams:
+                return {
+                    "title": streams_data.get("title", first.get("title", query)),
+                    "stream_url": mp4_streams[0]["url"],
+                    "duration": streams_data.get("duration", 60)
+                }
+        except Exception:
+            continue
+    return None
+
+def search_via_ytdlp(query):
+    """Dự phòng dùng yt-dlp với client tv_embedded (ít bị chặn bot hơn web/android)"""
+    ydl_opts = {
+        'format': 'best[ext=mp4][height<=360]/worst[ext=mp4]/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'default_search': 'ytsearch1',
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['tv_embedded', 'mweb']
+            }
+        }
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(query, download=False)
+        video = info['entries'][0] if ('entries' in info and info['entries']) else info
+        stream_url = video.get('url')
+        if not stream_url:
+            return None
+        return {
+            "title": video.get('title', query),
+            "stream_url": stream_url,
+            "duration": video.get('duration', 60)
+        }
+
 @app.route('/')
 def index():
     return render_template('index.html')
@@ -50,47 +127,32 @@ def search_video():
         return jsonify({"error": "Vui long nhap ten video"}), 400
 
     query = query.strip()
-    ydl_opts = {
-        'format': 'best[ext=mp4][height<=360]/worst[ext=mp4]/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'default_search': 'ytsearch1',
-        'extract_flat': False,
-        # Giả lập client di động để tránh lỗi "The page needs to be reloaded"
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios', 'web']
-            }
-        }
-    }
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(query, download=False)
-            if 'entries' in info and len(info['entries']) > 0:
-                video = info['entries'][0]
-            else:
-                video = info
+        # Ưu tiên lấy qua Piped API trước để tránh lỗi chặn IP Vercel
+        result = search_via_piped(query)
+        
+        # Nếu các node Piped bận thì thử lại bằng yt-dlp client tv_embedded
+        if not result:
+            result = search_via_ytdlp(query)
 
-            stream_url = video.get('url')
-            if not stream_url:
-                return jsonify({"error": "Khong trich xuat duoc luong video"}), 500
+        if not result or not result.get("stream_url"):
+            return jsonify({"error": "Khong lay duoc luong video luc nay, vui long thu lai"}), 500
 
-            state = {
-                "query": query,
-                "title": video.get('title', query),
-                "stream_url": stream_url,
-                "duration": video.get('duration', 60),
-                "current_t": 0.0
-            }
-            save_state(state)
+        state = {
+            "query": query,
+            "title": result["title"],
+            "stream_url": result["stream_url"],
+            "duration": result["duration"],
+            "current_t": 0.0
+        }
+        save_state(state)
 
-            return jsonify({
-                "status": "ok",
-                "title": state["title"],
-                "duration": state["duration"]
-            })
+        return jsonify({
+            "status": "ok",
+            "title": state["title"],
+            "duration": state["duration"]
+        })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -110,12 +172,9 @@ def get_frame():
     if duration > 0 and t >= duration:
         t = t % duration
 
-    # Cập nhật mốc thời gian hiện tại để giao diện Web đồng bộ xem trước
     state["current_t"] = round(t, 2)
     save_state(state)
 
-    # Nhảy thẳng đến giây thứ t (-ss trước -i giúp fast seek không tải cả video)
-    # Xuất ra đúng 1 khung hình JPEG 320x240 nén nhẹ (-q:v 12) cho ESP32 thường
     cmd = [
         FFMPEG_BIN,
         '-ss', str(t),
