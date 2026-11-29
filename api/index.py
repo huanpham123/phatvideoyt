@@ -7,26 +7,23 @@ import time
 import base64
 import hashlib
 import hmac
+import shutil
 import traceback
 import subprocess
 import tempfile
 from urllib.parse import quote
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from flask import Flask, request, jsonify, render_template, Response
 from PIL import Image
 
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
 app = Flask(__name__, template_folder="../templates")
-
-
-@app.before_request
-def _normalize_path():
-    p = request.path or "/"
-    for prefix in ("/api/index", "/api/index.py"):
-        if p == prefix or p.startswith(prefix + "/"):
-            request.environ["PATH_INFO"] = p[len(prefix):] or "/"
-            return
 
 
 @app.errorhandler(Exception)
@@ -48,6 +45,9 @@ WORKER_URL = os.environ.get(
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
+
+INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+CLIENT_VER = "2.20241120.01.00"
 
 
 # ============ STATE ============
@@ -71,7 +71,7 @@ def read_state(t):
 
 
 # ============ RELAY ============
-def relay_get(url, timeout=12):
+def relay_get(url, timeout=10):
     try:
         r = requests.get(WORKER_URL.format(quote(url, safe="")),
                          timeout=timeout,
@@ -115,14 +115,11 @@ def _balanced_json(text, start, max_len=5_000_000):
         return None
 
 
-def extract_player_json_from_html(html):
+def extract_player_from_html(html):
     if not html:
         return None
-    patterns = [
-        r'ytInitialPlayerResponse\s*=\s*',
-        r'"ytInitialPlayerResponse"\s*:\s*',
-    ]
-    for pat in patterns:
+    for pat in (r'ytInitialPlayerResponse\s*=\s*',
+                r'"ytInitialPlayerResponse"\s*:\s*'):
         m = re.search(pat, html)
         if not m:
             continue
@@ -197,8 +194,7 @@ def _build_result(pj, source):
             source, ps.get("status"), ps.get("reason"))
         return None
     return {
-        "ok": True,
-        "source": source,
+        "ok": True, "source": source,
         "title": details.get("title", "Unknown"),
         "duration": int(details.get("lengthSeconds") or 0),
         "stream_url": stream,
@@ -206,7 +202,81 @@ def _build_result(pj, source):
     }
 
 
-# ============ 4 CHIẾN LƯỢC FETCH ============
+# ============ STRATEGY 1: yt-dlp (no cookies) ============
+def try_ytdlp(vid):
+    if yt_dlp is None:
+        return None, "ytdlp_not_installed"
+    opts = {
+        'quiet': True, 'no_warnings': True, 'skip_download': True,
+        'noplaylist': True, 'nocheckcertificate': True,
+        'cachedir': False, 'noprogress': True, 'socket_timeout': 8,
+        'format': 'worst[ext=mp4][height<=360]/worst[ext=mp4]/worst',
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['web_safari', 'mweb',
+                                  'tv_embedded', 'ios',
+                                  'android'],
+                'skip': ['hls', 'dash'],
+            }
+        },
+        'http_headers': {
+            'User-Agent': WEB_UA,
+            'Accept-Language': 'en-US,en;q=0.9',
+        },
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                f"https://www.youtube.com/watch?v={vid}",
+                download=False)
+    except Exception as e:
+        return None, f"fail:{str(e)[:150]}"
+
+    stream_url = info.get('url')
+    if not stream_url and info.get('requested_formats'):
+        stream_url = info['requested_formats'][0].get('url')
+    if not stream_url:
+        for f in (info.get('formats') or []):
+            if f.get('url'):
+                stream_url = f['url']
+                break
+    if not stream_url:
+        return None, "no_stream_url"
+
+    return {
+        "ok": True, "source": "ytdlp",
+        "title": info.get('title', 'Unknown'),
+        "duration": int(info.get('duration') or 0),
+        "stream_url": stream_url,
+        "storyboards": _extract_sb_from_ytdlp_info(info),
+    }, "ok"
+
+
+def _extract_sb_from_ytdlp_info(info):
+    sbs = []
+    for i, sb in enumerate(info.get('storyboards') or []):
+        tpl = sb.get('url')
+        if not tpl:
+            continue
+        if '?' in tpl:
+            base, q = tpl.split('?', 1)
+            sig = q.split('=', 1)[1] if '=' in q else q
+        else:
+            base, sig = tpl, ''
+        sbs.append({
+            "level": i,
+            "w": sb.get('thumbnailWidth', 160),
+            "h": sb.get('thumbnailHeight', 90),
+            "count": sb.get('thumbnailCount', 100),
+            "cols": sb.get('columns', 5),
+            "rows": sb.get('rows', 5),
+            "interval": sb.get('interval', 2000),
+            "name": "sb", "sig": sig, "base": base,
+        })
+    return sbs
+
+
+# ============ STRATEGY 2-4: watch page qua Worker ============
 def try_watch_page(vid):
     url = (f"https://www.youtube.com/watch?v={vid}"
            f"&hl=en&gl=US&bpctr=9999999999&has_verified=1")
@@ -215,13 +285,11 @@ def try_watch_page(vid):
         return None, "no_response"
     if r.status_code != 200:
         return None, f"HTTP_{r.status_code}"
-    pj = extract_player_json_from_html(r.text)
+    pj = extract_player_from_html(r.text)
     if not pj:
         return None, f"no_player_in_{len(r.text)}B"
     res = _build_result(pj, "watch_page")
-    if res:
-        return res, "ok"
-    return None, "no_stream_no_sb"
+    return (res, "ok") if res else (None, "no_stream_no_sb")
 
 
 def try_pbj(vid):
@@ -253,46 +321,24 @@ def try_embed(vid):
         return None, "no_response"
     if r.status_code != 200:
         return None, f"HTTP_{r.status_code}"
-    pj = extract_player_json_from_html(r.text)
+    pj = extract_player_from_html(r.text)
     if not pj:
         return None, f"no_player_in_{len(r.text)}B"
     res = _build_result(pj, "embed_page")
-    if res:
-        return res, "ok"
-    return None, "no_stream_no_sb"
-
-
-def try_watch_mobile(vid):
-    url = (f"https://m.youtube.com/watch?v={vid}"
-           f"&hl=en&gl=US&bpctr=9999999999")
-    r = relay_get(url, timeout=10)
-    if not r:
-        return None, "no_response"
-    if r.status_code != 200:
-        return None, f"HTTP_{r.status_code}"
-    pj = extract_player_json_from_html(r.text)
-    if not pj:
-        return None, f"no_player_in_{len(r.text)}B"
-    res = _build_result(pj, "watch_mobile")
-    if res:
-        return res, "ok"
-    return None, "no_stream_no_sb"
+    return (res, "ok") if res else (None, "no_stream_no_sb")
 
 
 # ============ FFMPEG ============
-_ffmpeg_bin = None
-
-
 def ffmpeg_path():
-    global _ffmpeg_bin
-    if _ffmpeg_bin:
-        return _ffmpeg_bin
+    """Render có ffmpeg system, fallback imageio-ffmpeg nếu có."""
+    ff = shutil.which("ffmpeg")
+    if ff:
+        return ff
     try:
         import imageio_ffmpeg
-        _ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        _ffmpeg_bin = "ffmpeg"
-    return _ffmpeg_bin
+        return "ffmpeg"
 
 
 def ffmpeg_extract_frame(stream_url, t, quality=12):
@@ -310,7 +356,7 @@ def ffmpeg_extract_frame(stream_url, t, quality=12):
             "-f", "image2", "-y", out,
         ]
         try:
-            subprocess.run(cmd, timeout=18,
+            subprocess.run(cmd, timeout=25,
                            stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE, check=True)
             if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -324,6 +370,7 @@ def ffmpeg_extract_frame(stream_url, t, quality=12):
     return None
 
 
+# ============ STORYBOARD FRAME ============
 def storyboard_extract_frame(level, t_seconds):
     try:
         interval = level["interval"] / 1000.0
@@ -385,8 +432,7 @@ def fetch_thumbnail_multi(vid):
 
 def thumbnail_to_frame(url):
     try:
-        r = requests.get(url, timeout=6,
-                         headers={"User-Agent": WEB_UA})
+        r = requests.get(url, timeout=6, headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
         w, h = img.size
@@ -413,25 +459,41 @@ def fetch_video_data(vid):
     start = time.time()
     attempts = {}
 
+    # Chạy song song 4 chiến lược để giảm latency
     strategies = [
+        ("ytdlp", try_ytdlp),
         ("watch_page", try_watch_page),
         ("pbj", try_pbj),
         ("embed", try_embed),
-        ("watch_mobile", try_watch_mobile),
     ]
 
-    for name, fn in strategies:
+    winner = None
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futures = {ex.submit(fn, vid): name for name, fn in strategies}
         try:
-            res, status = fn(vid)
-            attempts[name] = status
-            if res:
-                res["elapsed"] = round(time.time() - start, 2)
-                res["attempts"] = attempts
-                return res
+            for fut in as_completed(futures, timeout=45):
+                name = futures[fut]
+                try:
+                    res, status = fut.result(timeout=0.1)
+                except Exception as e:
+                    attempts[name] = f"exc:{str(e)[:60]}"
+                    continue
+                attempts[name] = status
+                if res:
+                    winner = res
+                    for f in futures:
+                        if not f.done():
+                            f.cancel()
+                    break
         except Exception as e:
-            attempts[name] = f"exc:{str(e)[:60]}"
+            attempts["_race"] = f"timeout:{str(e)[:60]}"
 
-    # Fallback thumbnail
+    if winner:
+        winner["elapsed"] = round(time.time() - start, 2)
+        winner["attempts"] = attempts
+        return winner
+
+    # Fallback: thumbnail
     thumbs = fetch_thumbnail_multi(vid)
     if thumbs:
         return {
@@ -471,8 +533,10 @@ def ping():
     return jsonify({
         "ok": True,
         "ts": int(time.time()),
+        "host": "render",
+        "ytdlp_loaded": yt_dlp is not None,
+        "ffmpeg": ffmpeg_path(),
         "worker_configured": "YOUR-SUBDOMAIN" not in WORKER_URL,
-        "worker_url": WORKER_URL.split("?")[0],
     })
 
 
@@ -606,4 +670,5 @@ def api_frame():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=3000, debug=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)),
+            debug=False)
