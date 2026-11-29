@@ -6,7 +6,11 @@ from flask import Flask, request, jsonify, Response, render_template
 import yt_dlp
 import imageio_ffmpeg
 
-app = Flask(__name__, template_folder='../templates')
+# Xác định đường dẫn tuyệt đối tới thư mục gốc dự án (tương thích cả Local lẫn Vercel)
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMPLATE_DIR = os.path.join(BASE_DIR, 'templates')
+
+app = Flask(__name__, template_folder=TEMPLATE_DIR)
 
 # Tự động chọn thư mục tạm phù hợp (Windows Temp hoặc /tmp trên Vercel)
 STATE_FILE = os.path.join(tempfile.gettempdir(), 'yt_esp32_state.json')
@@ -106,9 +110,12 @@ def get_frame():
     if duration > 0 and t >= duration:
         t = t % duration
 
+    # Cập nhật mốc thời gian hiện tại để giao diện Web đồng bộ xem trước
     state["current_t"] = round(t, 2)
     save_state(state)
 
+    # Nhảy thẳng đến giây thứ t (-ss trước -i giúp fast seek không tải cả video)
+    # Xuất ra đúng 1 khung hình JPEG 320x240 nén nhẹ (-q:v 12) cho ESP32 thường
     cmd = [
         FFMPEG_BIN,
         '-ss', str(t),
