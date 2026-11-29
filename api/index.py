@@ -37,15 +37,20 @@ INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
 DEFAULT_VISITOR = "Cgtoa3F4cjNaS0FFMiigpcisBg%3D%3D"
 CLIENT_VER = "2.20241120.01.00"
 
-CORS_PROXIES_GET = [
-    "https://api.allorigins.win/raw?url={}",
-    "https://api.codetabs.com/v1/proxy?quest={}",
-    "https://corsproxy.io/?url={}",
-]
+# Ưu tiên proxy nhanh nhất trước (codetabs thường nhanh nhất)
 CORS_PROXIES_POST = [
+    "https://api.codetabs.com/v1/proxy?quest={}",
     "https://api.allorigins.win/raw?url={}",
     "https://corsproxy.io/?url={}",
 ]
+CORS_PROXIES_GET = [
+    "https://api.codetabs.com/v1/proxy?quest={}",
+    "https://api.allorigins.win/raw?url={}",
+    "https://corsproxy.io/?url={}",
+]
+
+# Budget cứng cho toàn bộ /api/search (phải < 10s của Hobby)
+SEARCH_BUDGET = 7.0
 
 
 def new_session():
@@ -78,78 +83,7 @@ def read_state(token):
         return {}
 
 
-# ---------- JSON parsing ----------
-def _balanced_json(text, start, max_len=3_000_000):
-    depth = 0
-    end = -1
-    in_str = False
-    esc = False
-    for i in range(start, min(len(text), start + max_len)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-    if end < 0:
-        return None
-    try:
-        return json.loads(text[start:end])
-    except json.JSONDecodeError:
-        return None
-
-
-def extract_player_json_from_html(html):
-    if not html:
-        return None
-    for m in re.finditer(
-            r'(?:var\s+)?(?:window\.)?["\']?ytInitialPlayerResponse'
-            r'["\']?\s*[:=]\s*', html):
-        start = html.find("{", m.end())
-        if start == -1:
-            continue
-        pj = _balanced_json(html, start)
-        if isinstance(pj, dict) and pj.get("videoDetails"):
-            return pj
-    return None
-
-
-def parse_pbj_response(text):
-    try:
-        data = json.loads(text)
-    except Exception:
-        return None
-    if isinstance(data, list):
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            pr = item.get("playerResponse")
-            if isinstance(pr, dict) and pr.get("videoDetails"):
-                return pr
-            plr = item.get("player") or {}
-            if isinstance(plr, dict):
-                pr = plr.get("response")
-                if isinstance(pr, dict) and pr.get("videoDetails"):
-                    return pr
-    elif isinstance(data, dict):
-        pr = data.get("playerResponse")
-        if isinstance(pr, dict) and pr.get("videoDetails"):
-            return pr
-    return None
-
-
+# ---------- Player body / headers ----------
 def build_player_body(vid):
     return {
         "context": {
@@ -180,124 +114,66 @@ def build_player_headers():
     }
 
 
-# ---------- 4 tầng fetch ----------
-def try_direct_player(vid):
-    url = (f"https://www.youtube.com/youtubei/v1/player"
-           f"?key={INNERTUBE_KEY}&prettyPrint=false")
+# ---------- 1 request = 1 proxy ----------
+def _try_proxy_post(vid, tpl, timeout):
+    """POST /youtubei/v1/player qua proxy. Return player_json hoặc None."""
     try:
-        s = new_session()
-        r = s.post(url, json=build_player_body(vid),
-                   headers=build_player_headers(), timeout=8)
+        url = (f"https://www.youtube.com/youtubei/v1/player"
+               f"?key={INNERTUBE_KEY}&prettyPrint=false")
+        enc = quote(url, safe="")
+        r = requests.post(tpl.format(enc),
+                          json=build_player_body(vid),
+                          headers=build_player_headers(),
+                          timeout=min(timeout, 5.0))
         if r.status_code == 200:
-            j = r.json()
-            if j.get("videoDetails"):
-                return j
-        app.logger.warning("direct: HTTP %s", r.status_code)
+            try:
+                j = r.json()
+                if isinstance(j, dict) and j.get("videoDetails"):
+                    return j
+            except Exception:
+                pass
+        app.logger.info("proxy_post %s -> HTTP %s len=%s",
+                        tpl.split("/")[2], r.status_code, len(r.text))
     except Exception as e:
-        app.logger.warning("direct err: %s", e)
+        app.logger.info("proxy_post %s err: %s",
+                        tpl.split("/")[2], e)
     return None
 
 
-def try_proxy_player(vid):
-    url = (f"https://www.youtube.com/youtubei/v1/player"
-           f"?key={INNERTUBE_KEY}&prettyPrint=false")
-    enc = quote(url, safe="")
-    body = build_player_body(vid)
-    headers = build_player_headers()
-    for tpl in CORS_PROXIES_POST:
-        try:
-            r = requests.post(tpl.format(enc), json=body,
-                              headers=headers, timeout=15)
-            if r.status_code == 200:
-                try:
-                    j = json.loads(r.text)
-                    if isinstance(j, dict) and j.get("videoDetails"):
-                        return j
-                except Exception:
-                    pass
-            app.logger.warning("proxy %s: HTTP %s",
-                               tpl.split("/")[2], r.status_code)
-        except Exception as e:
-            app.logger.warning("proxy %s err: %s",
-                               tpl.split("/")[2], e)
+def _try_proxy_pbj(vid, tpl, timeout):
+    """GET youtube.com/watch?v=X&pbj=1 qua proxy. Return player_json hoặc None."""
+    try:
+        url = (f"https://www.youtube.com/watch?v={vid}"
+               f"&pbj=1&hl=en&gl=US")
+        enc = quote(url, safe="")
+        r = requests.get(tpl.format(enc),
+                         headers={"User-Agent": WEB_UA,
+                                  "Accept": "application/json, */*"},
+                         timeout=min(timeout, 5.0))
+        if r.status_code == 200 and len(r.text) > 2000:
+            try:
+                data = json.loads(r.text)
+            except Exception:
+                return None
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    pr = item.get("playerResponse")
+                    if isinstance(pr, dict) and pr.get("videoDetails"):
+                        return pr
+                    plr = item.get("player") or {}
+                    if isinstance(plr, dict):
+                        pr2 = plr.get("response")
+                        if isinstance(pr2, dict) and pr2.get("videoDetails"):
+                            return pr2
+    except Exception as e:
+        app.logger.info("proxy_pbj %s err: %s",
+                        tpl.split("/")[2], e)
     return None
 
 
-def try_pbj(vid):
-    """GET youtube.com/watch?v=X&pbj=1 → YouTube trả JSON (player response)."""
-    url = f"https://www.youtube.com/watch?v={vid}&pbj=1&hl=en&gl=US"
-    enc = quote(url, safe="")
-    urls = [url] + [tpl.format(enc) for tpl in CORS_PROXIES_GET]
-
-    def fetch(u):
-        try:
-            r = requests.get(u, timeout=10, headers={
-                "User-Agent": WEB_UA,
-                "Accept": "application/json, */*",
-                "Accept-Language": "en-US,en;q=0.9",
-            })
-            if r.status_code == 200 and len(r.text) > 5000:
-                return r.text
-        except Exception:
-            pass
-        return None
-
-    start = time.time()
-    with ThreadPoolExecutor(max_workers=len(urls)) as ex:
-        futures = {ex.submit(fetch, u): u for u in urls}
-        try:
-            for fut in as_completed(futures, timeout=12):
-                text = fut.result()
-                if text:
-                    pj = parse_pbj_response(text)
-                    if pj:
-                        return pj
-                if time.time() - start > 12:
-                    break
-        except Exception:
-            pass
-    return None
-
-
-def try_html(vid):
-    watch = (f"https://www.youtube.com/watch?v={vid}"
-             f"&hl=en&gl=US&bpctr=9999999999")
-    embed = f"https://www.youtube.com/embed/{vid}?hl=en&gl=US"
-    urls = [watch, embed]
-    for tpl in CORS_PROXIES_GET:
-        urls.append(tpl.format(quote(watch, safe="")))
-        urls.append(tpl.format(quote(embed, safe="")))
-
-    def fetch(u):
-        try:
-            r = requests.get(u, timeout=10, headers={
-                "User-Agent": WEB_UA,
-                "Accept": "text/html,*/*",
-                "Accept-Language": "en-US,en;q=0.9",
-            })
-            if r.status_code == 200 and len(r.text) > 20000:
-                return r.text
-        except Exception:
-            pass
-        return None
-
-    start = time.time()
-    with ThreadPoolExecutor(max_workers=len(urls)) as ex:
-        futures = {ex.submit(fetch, u): u for u in urls}
-        try:
-            for fut in as_completed(futures, timeout=12):
-                text = fut.result()
-                if text:
-                    pj = extract_player_json_from_html(text)
-                    if pj:
-                        return pj
-                if time.time() - start > 12:
-                    break
-        except Exception:
-            pass
-    return None
-
-
+# ---------- Extract ----------
 def extract_stream_url(pj):
     st = pj.get("streamingData") or {}
     formats = (st.get("formats") or []) + \
@@ -351,51 +227,89 @@ def extract_storyboards(pj):
         return []
 
 
-def fetch_video_data(vid):
-    attempts = {}
-    pj = None
-    source = None
-
-    for name, fn in (
-        ("direct_player", try_direct_player),
-        ("proxy_player", try_proxy_player),
-        ("pbj", try_pbj),
-        ("html", try_html),
-    ):
-        try:
-            result = fn(vid)
-            if result:
-                pj = result
-                source = name
-                app.logger.info("got player via %s", name)
-                break
-            attempts[name] = "no result"
-        except Exception as e:
-            attempts[name] = str(e)[:100]
-
-    if not pj:
-        return {"ok": False, "code": "ALL_FAILED",
-                "error": ("Cả 4 cách đều fail (direct_player, "
-                          "proxy_player, pbj, html). Chạy "
-                          "/api/_debug?v=xxx để xem chi tiết."),
-                "attempts": attempts}
-
+def process_player(pj, source):
+    """Return dict nếu player có data dùng được, None nếu không."""
     details = pj.get("videoDetails") or {}
     sb = extract_storyboards(pj)
     stream = extract_stream_url(pj)
-    ps = pj.get("playabilityStatus") or {}
-
     if not sb and not stream:
-        return {"ok": False, "code": ps.get("status", "NO_DATA"),
-                "error": ps.get("reason", "Không có storyboard/stream"),
-                "source": source, "attempts": attempts}
+        return None
+    return {
+        "ok": True,
+        "source": source,
+        "title": details.get("title", "Unknown"),
+        "duration": int(details.get("lengthSeconds") or 0),
+        "stream_url": stream,
+        "storyboards": sb,
+    }
 
-    return {"ok": True, "source": source,
-            "title": details.get("title", "Unknown"),
-            "duration": int(details.get("lengthSeconds") or 0),
-            "stream_url": stream, "storyboards": sb}
+
+# ---------- RACE tất cả proxy song song ----------
+def fetch_video_data(vid, budget=SEARCH_BUDGET):
+    """
+    Race TẤT CẢ proxy cùng lúc. First valid result wins.
+    Budget cứng = 7s (an toàn cho Hobby 10s).
+    """
+    start = time.time()
+
+    def rem():
+        return max(0.5, budget - (time.time() - start))
+
+    tasks = {}
+    for i, tpl in enumerate(CORS_PROXIES_POST):
+        name = f"post_{i}_{tpl.split('/')[2]}"
+        tasks[name] = (lambda t=tpl: _try_proxy_post(vid, t, rem()))
+    for i, tpl in enumerate(CORS_PROXIES_GET):
+        name = f"pbj_{i}_{tpl.split('/')[2]}"
+        tasks[name] = (lambda t=tpl: _try_proxy_pbj(vid, t, rem()))
+
+    attempts = {}
+    winner = None
+    winner_name = None
+
+    with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+        futures = {ex.submit(fn): name for name, fn in tasks.items()}
+        try:
+            for fut in as_completed(futures, timeout=budget):
+                name = futures[fut]
+                try:
+                    pj = fut.result(timeout=0.05)
+                except Exception as e:
+                    attempts[name] = f"exc:{str(e)[:60]}"
+                    continue
+                if pj is None:
+                    attempts[name] = "no_player"
+                    continue
+                data = process_player(pj, name)
+                if data:
+                    winner = data
+                    winner_name = name
+                    for f in futures:
+                        if not f.done():
+                            f.cancel()
+                    break
+                else:
+                    attempts[name] = "no_sb_stream"
+                if rem() <= 0.5:
+                    break
+        except Exception as e:
+            attempts["_race"] = f"timeout:{str(e)[:60]}"
+
+    if winner:
+        app.logger.info("winner=%s after %.2fs",
+                        winner_name, time.time() - start)
+        return winner
+
+    return {
+        "ok": False,
+        "code": "ALL_FAILED",
+        "error": (f"Tất cả {len(tasks)} proxy fail/timeout trong "
+                  f"{budget:.0f}s. Thử lại sau 30s."),
+        "attempts": attempts,
+    }
 
 
+# ---------- Storyboard frame (rất nhanh, CDN i.ytimg.com) ----------
 def storyboard_extract_frame(level, t_seconds):
     try:
         interval = level["interval"] / 1000.0
@@ -411,7 +325,7 @@ def storyboard_extract_frame(level, t_seconds):
                .replace("$N", str(idx // per_sheet)))
         if level["sig"]:
             url = f"{url}?sqp={quote(level['sig'])}"
-        r = requests.get(url, timeout=8, headers={"User-Agent": WEB_UA})
+        r = requests.get(url, timeout=5, headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
         left, top = col * level["w"], row * level["h"]
@@ -451,63 +365,14 @@ def ping():
 @app.route("/api/_debug")
 @app.route("/_debug")
 def api_debug():
-    """Test TẤT CẢ 4 chiến lược, trả kết quả chi tiết."""
+    """Chạy fetch_video_data và trả chi tiết attempts."""
     vid = request.args.get("v", "eUMl-SOk7Yk")
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
         return jsonify({"ok": False, "error": "invalid video id"}), 400
-
-    results = {}
-
-    # 1. Direct POST
-    try:
-        url = (f"https://www.youtube.com/youtubei/v1/player"
-               f"?key={INNERTUBE_KEY}&prettyPrint=false")
-        s = new_session()
-        r = s.post(url, json=build_player_body(vid),
-                   headers=build_player_headers(), timeout=8)
-        results["direct_player"] = {
-            "status": r.status_code,
-            "len": len(r.text),
-            "has_videoDetails": '"videoDetails"' in r.text,
-            "preview": r.text[:200],
-        }
-    except Exception as e:
-        results["direct_player"] = {"error": str(e)[:200]}
-
-    # 2. Proxy POST
-    for tpl in CORS_PROXIES_POST:
-        name = tpl.split("/")[2]
-        try:
-            url = (f"https://www.youtube.com/youtubei/v1/player"
-                   f"?key={INNERTUBE_KEY}&prettyPrint=false")
-            enc = quote(url, safe="")
-            r = requests.post(tpl.format(enc), json=build_player_body(vid),
-                              headers=build_player_headers(), timeout=15)
-            results[f"proxy_player:{name}"] = {
-                "status": r.status_code,
-                "len": len(r.text),
-                "has_videoDetails": '"videoDetails"' in r.text,
-                "preview": r.text[:200],
-            }
-        except Exception as e:
-            results[f"proxy_player:{name}"] = {"error": str(e)[:200]}
-
-    # 3. pbj GET
-    try:
-        url = f"https://www.youtube.com/watch?v={vid}&pbj=1&hl=en&gl=US"
-        s = new_session()
-        r = s.get(url, timeout=10,
-                  headers={"Accept": "application/json, */*"})
-        results["pbj_direct"] = {
-            "status": r.status_code,
-            "len": len(r.text),
-            "has_playerResponse": '"playerResponse"' in r.text,
-            "preview": r.text[:200],
-        }
-    except Exception as e:
-        results["pbj_direct"] = {"error": str(e)[:200]}
-
-    return jsonify({"video_id": vid, "results": results})
+    t0 = time.time()
+    result = fetch_video_data(vid)
+    result["elapsed"] = round(time.time() - t0, 2)
+    return jsonify(result)
 
 
 @app.route("/api/search")
@@ -519,10 +384,12 @@ def api_search():
 
     video_id = get_video_id(q)
     if not video_id:
-        return jsonify({"ok": False,
-                        "error": ("Dán URL YouTube trực tiếp "
-                                  "(hỗ trợ tên video đã tắt vì cần "
-                                  "thêm round-trip proxy).")}), 400
+        return jsonify({
+            "ok": False,
+            "error": ("Dán URL YouTube trực tiếp "
+                      "(VD: https://youtu.be/xxx). "
+                      "Tên video không hỗ trợ để tránh timeout."),
+        }), 400
 
     data = fetch_video_data(video_id)
     if not data.get("ok"):
