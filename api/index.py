@@ -17,14 +17,11 @@ TEMP_DIR = tempfile.gettempdir()
 STATE_FILE = os.path.join(TEMP_DIR, 'yt_esp32_state.json')
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 
-# Danh sách các server Invidious hỗ trợ proxy stream MP4 trực tiếp (itag=18 là 360p MP4)
-INVIDIOUS_INSTANCES = [
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://invidious.privacyredirect.com",
-    "https://vid.puffyan.us",
-    "https://yt.artemislena.eu",
-    "https://invidious.flokinet.to"
+# Các node API Cobalt công cộng hỗ trợ trích xuất MP4 trực tiếp
+COBALT_INSTANCES = [
+    "https://api.cobalt.tools/",
+    "https://cobalt-api.kwiatekmiki.com/",
+    "https://co.wuk.sh/"
 ]
 
 def load_state():
@@ -48,26 +45,21 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False)
 
 def search_youtube_id(query):
-    """Lấy trực tiếp videoId và tiêu đề từ trang tìm kiếm công khai của YouTube (không bao giờ bị chặn bot)"""
+    """Tìm videoId và tiêu đề từ trang tìm kiếm công khai của YouTube"""
     encoded_q = urllib.parse.quote(query)
     url = f"https://www.youtube.com/results?search_query={encoded_q}"
     req = urllib.request.Request(url, headers={
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8'
     })
     with urllib.request.urlopen(req, timeout=10) as resp:
         html = resp.read().decode('utf-8', errors='ignore')
 
-    # Tìm danh sách videoId (11 ký tự) xuất hiện trong kết quả tìm kiếm
-    video_ids = re.findall(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
-    # Loại bỏ trùng lặp nhưng giữ nguyên thứ tự kết quả đầu tiên
-    unique_ids = list(dict.fromkeys(video_ids))
-    if not unique_ids:
+    video_ids = list(dict.fromkeys(re.findall(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)))
+    if not video_ids:
         return None
 
-    vid = unique_ids[0]
-
-    # Lấy tiêu đề video từ ytInitialData nếu có
+    vid = video_ids[0]
     title = query
     title_match = re.search(r'"videoId":"' + re.escape(vid) + r'".*?"title":\{"runs":\[\{"text":"(.*?)"\}\]', html)
     if title_match:
@@ -78,24 +70,34 @@ def search_youtube_id(query):
 
     return {"video_id": vid, "title": title}
 
-def find_working_stream_url(video_id):
-    """Kiểm tra node Invidious nào đang hoạt động để lấy link MP4 proxy (itag=18)"""
-    for base in INVIDIOUS_INSTANCES:
-        test_url = f"{base}/latest_version?id={video_id}&itag=18"
+def get_stream_via_cobalt(video_id):
+    """Gọi Cobalt API để lấy link MP4 360p trực tiếp"""
+    yt_url = f"https://www.youtube.com/watch?v={video_id}"
+    payload = json.dumps({
+        "url": yt_url,
+        "videoQuality": "360",
+        "youtubeVideoCodec": "h264",
+        "filenameStyle": "basic"
+    }).encode('utf-8')
+
+    for api_url in COBALT_INSTANCES:
         try:
-            req = urllib.request.Request(test_url, method='HEAD', headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status in (200, 206, 302):
-                    return test_url
+            req = urllib.request.Request(
+                api_url,
+                data=payload,
+                headers={
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                    'User-Agent': 'Mozilla/5.0'
+                },
+                method='POST'
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                if data.get("status") in ("tunnel", "redirect", "stream") and data.get("url"):
+                    return data["url"]
         except Exception:
-            # Một số server chặn HEAD nhưng vẫn cho GET, thử đọc 1 byte đầu tiên
-            try:
-                req_get = urllib.request.Request(test_url, headers={'User-Agent': 'Mozilla/5.0', 'Range': 'bytes=0-1'})
-                with urllib.request.urlopen(req_get, timeout=5) as resp_get:
-                    if resp_get.status in (200, 206):
-                        return test_url
-            except Exception:
-                continue
+            continue
     return None
 
 @app.route('/')
@@ -117,12 +119,12 @@ def search_video():
     try:
         yt_info = search_youtube_id(query)
         if not yt_info:
-            return jsonify({"error": "Khong tim thay video nao tren YouTube"}), 404
+            return jsonify({"error": "Khong tim thay video tren YouTube"}), 404
 
         video_id = yt_info["video_id"]
-        stream_url = find_working_stream_url(video_id)
+        stream_url = get_stream_via_cobalt(video_id)
         if not stream_url:
-            return jsonify({"error": "Cac may chu proxy video dang ban, vui long thu lai sau 5s"}), 503
+            return jsonify({"error": "Khong lay duoc luong MP4 tu cac node trung gian"}), 503
 
         state = {
             "query": query,
