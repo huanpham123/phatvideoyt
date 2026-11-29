@@ -4,15 +4,17 @@
     {
       "src": "api/index.py",
       "use": "@vercel/python",
-      "config": {
-        "maxDuration": 30
-      }
+      "config": { "maxLambdaSize": "50mb" }
     }
   ],
   "routes": [
-    {
-      "src": "/(.*)",
-      "dest": "api/index.py"
+    { "src": "/api/(.*)", "dest": "/api/index.py" },
+    { "src": "/", "dest": "/api/index.py" }
+  ],
+  "functions": {
+    "api/index.py": {
+      "memory": 1024,
+      "maxDuration": 30
     }
-  ]
+  }
 }
