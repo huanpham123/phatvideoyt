@@ -3,10 +3,7 @@
     "api/index.py": {
       "memory": 1024,
       "maxDuration": 10,
-      "includeFiles": "templates/**",
-      "config": {
-        "maxLambdaSize": "60mb"
-      }
+      "includeFiles": "templates/**"
     }
   }
 }
