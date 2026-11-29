@@ -11,7 +11,7 @@ import traceback
 import subprocess
 import tempfile
 from urllib.parse import quote
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from flask import Flask, request, jsonify, render_template, Response
@@ -20,7 +20,6 @@ from PIL import Image
 app = Flask(__name__, template_folder="../templates")
 
 
-# ============ PATH NORMALIZE ============
 @app.before_request
 def _normalize_path():
     p = request.path or "/"
@@ -41,7 +40,6 @@ def _handle_exc(e):
 SECRET = os.environ.get("STATE_SECRET",
                         "esp32-yt-tft-secret-key-2024").encode()
 
-# ⚠️ Cloudflare Worker URL của bạn
 WORKER_URL = os.environ.get(
     "WORKER_URL",
     "https://yt-relay.huankk683.workers.dev/?url={}"
@@ -51,21 +49,18 @@ WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
 
-INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
-CLIENT_VER = "2.20241120.01.00"
 
-
-# ============ STATE TOKEN ============
-def make_state(payload):
-    raw = json.dumps(payload, separators=(",", ":")).encode()
+# ============ STATE ============
+def make_state(p):
+    raw = json.dumps(p, separators=(",", ":")).encode()
     sig = hmac.new(SECRET, raw, hashlib.sha256).digest()[:16]
     return base64.urlsafe_b64encode(sig + raw).decode().rstrip("=")
 
 
-def read_state(token):
+def read_state(t):
     try:
-        pad = "=" * (-len(token) % 4)
-        data = base64.urlsafe_b64decode(token + pad)
+        pad = "=" * (-len(t) % 4)
+        data = base64.urlsafe_b64decode(t + pad)
         sig, raw = data[:16], data[16:]
         expect = hmac.new(SECRET, raw, hashlib.sha256).digest()[:16]
         if not hmac.compare_digest(sig, expect):
@@ -75,8 +70,8 @@ def read_state(token):
         return {}
 
 
-# ============ RELAY QUA CLOUDFLARE WORKER ============
-def relay_get(url, timeout=8):
+# ============ RELAY ============
+def relay_get(url, timeout=12):
     try:
         r = requests.get(WORKER_URL.format(quote(url, safe="")),
                          timeout=timeout,
@@ -87,117 +82,66 @@ def relay_get(url, timeout=8):
         return None
 
 
-def relay_post(url, body, headers, timeout=10):
+# ============ JSON PARSER ============
+def _balanced_json(text, start, max_len=5_000_000):
+    depth = 0
+    end = -1
+    in_str = False
+    esc = False
+    for i in range(start, min(len(text), start + max_len)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if end < 0:
+        return None
     try:
-        r = requests.post(WORKER_URL.format(quote(url, safe="")),
-                          json=body, headers=headers, timeout=timeout)
-        return r
-    except Exception as e:
-        app.logger.warning("relay_post err: %s", e)
+        return json.loads(text[start:end])
+    except json.JSONDecodeError:
         return None
 
 
-# ============ INNERTUBE PLAYER QUA RELAY ============
-def fetch_player_via_relay(vid):
-    """Gọi youtubei/v1/player qua Worker. Worker IP không bị chặn."""
-    url = (f"https://www.youtube.com/youtubei/v1/player"
-           f"?key={INNERTUBE_KEY}&prettyPrint=false")
-
-    clients = [
-        {
-            "ctx": {"clientName": "WEB", "clientVersion": CLIENT_VER,
-                    "hl": "en", "gl": "US"},
-            "headers": {"X-YouTube-Client-Name": "1",
-                        "X-YouTube-Client-Version": CLIENT_VER},
-        },
-        {
-            "ctx": {"clientName": "ANDROID",
-                    "clientVersion": "19.29.37",
-                    "androidSdkVersion": 32,
-                    "hl": "en", "gl": "US",
-                    "osName": "Android", "osVersion": "12"},
-            "headers": {"X-YouTube-Client-Name": "3",
-                        "X-YouTube-Client-Version": "19.29.37"},
-        },
-        {
-            "ctx": {"clientName": "IOS", "clientVersion": "19.29.1",
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "hl": "en", "gl": "US",
-                    "osName": "iPhone",
-                    "osVersion": "17.5.1.21F90"},
-            "headers": {"X-YouTube-Client-Name": "5",
-                        "X-YouTube-Client-Version": "19.29.1"},
-        },
-        {
-            "ctx": {"clientName": "WEB_EMBEDDED_PLAYER",
-                    "clientVersion": "1.20241120.01.00",
-                    "hl": "en", "gl": "US",
-                    "clientScreen": "EMBED"},
-            "headers": {"X-YouTube-Client-Name": "56",
-                        "X-YouTube-Client-Version":
-                            "1.20241120.01.00"},
-        },
+def extract_player_json_from_html(html):
+    if not html:
+        return None
+    patterns = [
+        r'ytInitialPlayerResponse\s*=\s*',
+        r'"ytInitialPlayerResponse"\s*:\s*',
     ]
-
-    for cli in clients:
-        body = {
-            "context": {
-                "client": cli["ctx"],
-                "user": {"lockedSafetyMode": False},
-                "request": {"useSsl": True},
-            },
-            "videoId": vid,
-            "contentCheckOk": True,
-            "racyCheckOk": True,
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": WEB_UA,
-            "Origin": "https://www.youtube.com",
-            "Referer": "https://www.youtube.com/",
-            **cli["headers"],
-        }
-        r = relay_post(url, body, headers)
-        if not r or r.status_code != 200:
-            app.logger.warning(
-                "relay %s HTTP %s",
-                cli["ctx"]["clientName"],
-                r.status_code if r else "None")
+    for pat in patterns:
+        m = re.search(pat, html)
+        if not m:
             continue
-        try:
-            j = r.json()
-        except Exception:
+        start = html.find("{", m.end())
+        if start == -1:
             continue
-        if j.get("videoDetails"):
-            stream = extract_stream_url(j)
-            sb = extract_storyboards(j)
-            if stream or sb:
-                details = j["videoDetails"]
-                return {
-                    "ok": True,
-                    "source": f"relay:{cli['ctx']['clientName']}",
-                    "title": details.get("title", "Unknown"),
-                    "duration": int(details.get("lengthSeconds") or 0),
-                    "stream_url": stream,
-                    "storyboards": sb,
-                }
-        else:
-            ps = (j.get("playabilityStatus") or {}).get(
-                "status", "unknown")
-            app.logger.warning(
-                "relay %s player status: %s",
-                cli["ctx"]["clientName"], ps)
+        pj = _balanced_json(html, start)
+        if isinstance(pj, dict) and pj.get("videoDetails"):
+            return pj
     return None
 
 
+# ============ EXTRACT ============
 def extract_stream_url(pj):
     st = pj.get("streamingData") or {}
     formats = (st.get("formats") or []) + \
               (st.get("adaptiveFormats") or [])
     if not formats:
         return None
-    # Ưu tiên itag 18 (360p có audio) → 22 (720p) → thấp nhất
     for it in (18, 22, 160, 133, 134, 135):
         for f in formats:
             try:
@@ -240,7 +184,102 @@ def extract_storyboards(pj):
         return []
 
 
-# ============ FFMPEG EXTRACT FRAME ============
+def _build_result(pj, source):
+    if not pj:
+        return None
+    details = pj.get("videoDetails") or {}
+    stream = extract_stream_url(pj)
+    sb = extract_storyboards(pj)
+    ps = pj.get("playabilityStatus") or {}
+    if not stream and not sb:
+        app.logger.warning(
+            "source=%s status=%s reason=%s",
+            source, ps.get("status"), ps.get("reason"))
+        return None
+    return {
+        "ok": True,
+        "source": source,
+        "title": details.get("title", "Unknown"),
+        "duration": int(details.get("lengthSeconds") or 0),
+        "stream_url": stream,
+        "storyboards": sb,
+    }
+
+
+# ============ 4 CHIẾN LƯỢC FETCH ============
+def try_watch_page(vid):
+    url = (f"https://www.youtube.com/watch?v={vid}"
+           f"&hl=en&gl=US&bpctr=9999999999&has_verified=1")
+    r = relay_get(url, timeout=12)
+    if not r:
+        return None, "no_response"
+    if r.status_code != 200:
+        return None, f"HTTP_{r.status_code}"
+    pj = extract_player_json_from_html(r.text)
+    if not pj:
+        return None, f"no_player_in_{len(r.text)}B"
+    res = _build_result(pj, "watch_page")
+    if res:
+        return res, "ok"
+    return None, "no_stream_no_sb"
+
+
+def try_pbj(vid):
+    url = f"https://www.youtube.com/watch?v={vid}&pbj=1&hl=en&gl=US"
+    r = relay_get(url, timeout=10)
+    if not r:
+        return None, "no_response"
+    if r.status_code != 200:
+        return None, f"HTTP_{r.status_code}"
+    try:
+        data = r.json()
+    except Exception:
+        return None, f"not_json_{len(r.text)}B"
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                pj = item.get("playerResponse")
+                if isinstance(pj, dict) and pj.get("videoDetails"):
+                    res = _build_result(pj, "pbj")
+                    if res:
+                        return res, "ok"
+    return None, f"no_player_in_{len(r.text)}B"
+
+
+def try_embed(vid):
+    url = f"https://www.youtube.com/embed/{vid}?hl=en&gl=US"
+    r = relay_get(url, timeout=10)
+    if not r:
+        return None, "no_response"
+    if r.status_code != 200:
+        return None, f"HTTP_{r.status_code}"
+    pj = extract_player_json_from_html(r.text)
+    if not pj:
+        return None, f"no_player_in_{len(r.text)}B"
+    res = _build_result(pj, "embed_page")
+    if res:
+        return res, "ok"
+    return None, "no_stream_no_sb"
+
+
+def try_watch_mobile(vid):
+    url = (f"https://m.youtube.com/watch?v={vid}"
+           f"&hl=en&gl=US&bpctr=9999999999")
+    r = relay_get(url, timeout=10)
+    if not r:
+        return None, "no_response"
+    if r.status_code != 200:
+        return None, f"HTTP_{r.status_code}"
+    pj = extract_player_json_from_html(r.text)
+    if not pj:
+        return None, f"no_player_in_{len(r.text)}B"
+    res = _build_result(pj, "watch_mobile")
+    if res:
+        return res, "ok"
+    return None, "no_stream_no_sb"
+
+
+# ============ FFMPEG ============
 _ffmpeg_bin = None
 
 
@@ -257,7 +296,6 @@ def ffmpeg_path():
 
 
 def ffmpeg_extract_frame(stream_url, t, quality=12):
-    """Extract 1 frame JPEG 320x240 từ googlevideo.com tại t giây."""
     ff = ffmpeg_path()
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "f.jpg")
@@ -286,7 +324,6 @@ def ffmpeg_extract_frame(stream_url, t, quality=12):
     return None
 
 
-# ============ STORYBOARD FRAME ============
 def storyboard_extract_frame(level, t_seconds):
     try:
         interval = level["interval"] / 1000.0
@@ -373,12 +410,28 @@ def thumbnail_to_frame(url):
 
 # ============ TỔNG HỢP ============
 def fetch_video_data(vid):
-    # 1) Ưu tiên relay player → stream URL thật
-    r = fetch_player_via_relay(vid)
-    if r:
-        return r
+    start = time.time()
+    attempts = {}
 
-    # 2) Fallback: chỉ có thumbnail
+    strategies = [
+        ("watch_page", try_watch_page),
+        ("pbj", try_pbj),
+        ("embed", try_embed),
+        ("watch_mobile", try_watch_mobile),
+    ]
+
+    for name, fn in strategies:
+        try:
+            res, status = fn(vid)
+            attempts[name] = status
+            if res:
+                res["elapsed"] = round(time.time() - start, 2)
+                res["attempts"] = attempts
+                return res
+        except Exception as e:
+            attempts[name] = f"exc:{str(e)[:60]}"
+
+    # Fallback thumbnail
     thumbs = fetch_thumbnail_multi(vid)
     if thumbs:
         return {
@@ -386,10 +439,14 @@ def fetch_video_data(vid):
             "title": None, "duration": 0,
             "stream_url": None, "storyboards": [],
             "thumbs": thumbs,
+            "attempts": attempts,
+            "elapsed": round(time.time() - start, 2),
         }
 
     return {"ok": False, "code": "ALL_FAILED",
-            "error": "Worker relay và thumbnail đều fail"}
+            "error": "Tất cả chiến lược fail và không có thumbnail",
+            "attempts": attempts,
+            "elapsed": round(time.time() - start, 2)}
 
 
 # ============ ROUTES ============
@@ -425,15 +482,13 @@ def api_debug():
     vid = request.args.get("v", "eUMl-SOk7Yk")
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
         return jsonify({"ok": False, "error": "invalid id"}), 400
-    t0 = time.time()
     result = fetch_video_data(vid)
-    result["total_elapsed"] = round(time.time() - t0, 2)
     if result.get("stream_url"):
         result["stream_preview"] = result["stream_url"][:100]
         result["stream_url"] = "(hidden)"
     if result.get("storyboards"):
         result["sb_count"] = len(result["storyboards"])
-        result["storyboards"] = "hidden"
+        result["storyboards"] = "(hidden)"
     if result.get("thumbs"):
         result["thumbs"] = list(result["thumbs"].keys())
     return jsonify(result)
@@ -455,6 +510,7 @@ def api_search():
         return jsonify({"ok": False,
                         "error": data.get("error", "Unknown"),
                         "code": data.get("code"),
+                        "attempts": data.get("attempts"),
                         "video_id": video_id}), 502
 
     sb_levels = data.get("storyboards") or []
@@ -490,6 +546,8 @@ def api_search():
         "has_thumbnail": bool(data.get("thumbs")),
         "thumbnail_count": len(data.get("thumbs") or {}),
         "source": data.get("source"),
+        "elapsed": data.get("elapsed"),
+        "attempts": data.get("attempts"),
         "state": token,
     })
 
@@ -502,7 +560,6 @@ def api_frame():
         t_sec = max(0.0, float(request.args.get("t", "0")))
     except ValueError:
         t_sec = 0.0
-
     payload = read_state(token)
     if not payload:
         return jsonify({"ok": False,
@@ -512,7 +569,6 @@ def api_frame():
     sb_info = payload.get("sb")
     thumbs = payload.get("th") or {}
 
-    # 1) STREAM — video thật (ưu tiên)
     if stream_url:
         img = ffmpeg_extract_frame(stream_url, t_sec, quality=12)
         if img:
@@ -522,7 +578,6 @@ def api_frame():
             return resp
         app.logger.warning("stream ffmpeg fail, fallback")
 
-    # 2) STORYBOARD
     if sb_info and sb_info.get("levels"):
         lvls = sb_info["levels"]
         target = next((L for L in lvls
@@ -534,7 +589,6 @@ def api_frame():
             resp.headers["Cache-Control"] = "no-store"
             return resp
 
-    # 3) THUMBNAIL (fallback cuối)
     if thumbs:
         order = ["0", "1", "2", "3", "hq"]
         avail = [k for k in order if k in thumbs]
