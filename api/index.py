@@ -1,11 +1,11 @@
 import os
+import re
 import json
 import urllib.request
 import urllib.parse
 import tempfile
 import subprocess
 from flask import Flask, request, jsonify, Response, render_template
-import yt_dlp
 import imageio_ffmpeg
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,12 +17,14 @@ TEMP_DIR = tempfile.gettempdir()
 STATE_FILE = os.path.join(TEMP_DIR, 'yt_esp32_state.json')
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 
-# Danh sách các server Piped công cộng giúp lấy luồng video không bị YouTube chặn IP Vercel
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://api.piped.projectsegfau.lt",
-    "https://pipedapi.in.projectsegfau.lt"
+# Danh sách các server Invidious hỗ trợ proxy stream MP4 trực tiếp (itag=18 là 360p MP4)
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.privacyredirect.com",
+    "https://vid.puffyan.us",
+    "https://yt.artemislena.eu",
+    "https://invidious.flokinet.to"
 ]
 
 def load_state():
@@ -34,9 +36,10 @@ def load_state():
             pass
     return {
         "query": "",
+        "video_id": "",
         "title": "Chưa có video nào được chọn",
         "stream_url": "",
-        "duration": 0,
+        "duration": 180,
         "current_t": 0.0
     }
 
@@ -44,73 +47,56 @@ def save_state(state):
     with open(STATE_FILE, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False)
 
-def fetch_json(url, timeout=8):
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode('utf-8'))
-
-def search_via_piped(query):
-    """Tìm video và lấy link MP4 trực tiếp qua Piped API (không cần cookies)"""
+def search_youtube_id(query):
+    """Lấy trực tiếp videoId và tiêu đề từ trang tìm kiếm công khai của YouTube (không bao giờ bị chặn bot)"""
     encoded_q = urllib.parse.quote(query)
-    for base in PIPED_INSTANCES:
+    url = f"https://www.youtube.com/results?search_query={encoded_q}"
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9'
+    })
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        html = resp.read().decode('utf-8', errors='ignore')
+
+    # Tìm danh sách videoId (11 ký tự) xuất hiện trong kết quả tìm kiếm
+    video_ids = re.findall(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
+    # Loại bỏ trùng lặp nhưng giữ nguyên thứ tự kết quả đầu tiên
+    unique_ids = list(dict.fromkeys(video_ids))
+    if not unique_ids:
+        return None
+
+    vid = unique_ids[0]
+
+    # Lấy tiêu đề video từ ytInitialData nếu có
+    title = query
+    title_match = re.search(r'"videoId":"' + re.escape(vid) + r'".*?"title":\{"runs":\[\{"text":"(.*?)"\}\]', html)
+    if title_match:
         try:
-            search_data = fetch_json(f"{base}/search?q={encoded_q}&filter=videos")
-            items = search_data.get("items", [])
-            if not items:
-                continue
-
-            first = items[0]
-            video_url = first.get("url", "")
-            video_id = video_url.split("v=")[-1] if "v=" in video_url else ""
-            if not video_id:
-                continue
-
-            streams_data = fetch_json(f"{base}/streams/{video_id}")
-            video_streams = streams_data.get("videoStreams", [])
-            
-            # Chọn luồng MP4 chất lượng thấp (144p/240p/360p) để FFmpeg seek nhanh
-            mp4_streams = [
-                s for s in video_streams
-                if s.get("format") == "MPEG_4" and s.get("url")
-            ]
-            # Sắp xếp từ độ phân giải thấp đến cao
-            mp4_streams.sort(key=lambda x: int(str(x.get("quality", "999p")).replace("p", "") or 999))
-
-            if mp4_streams:
-                return {
-                    "title": streams_data.get("title", first.get("title", query)),
-                    "stream_url": mp4_streams[0]["url"],
-                    "duration": streams_data.get("duration", 60)
-                }
+            title = json.loads(f'"{title_match.group(1)}"')
         except Exception:
-            continue
-    return None
+            title = title_match.group(1)
 
-def search_via_ytdlp(query):
-    """Dự phòng dùng yt-dlp với client tv_embedded (ít bị chặn bot hơn web/android)"""
-    ydl_opts = {
-        'format': 'best[ext=mp4][height<=360]/worst[ext=mp4]/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'default_search': 'ytsearch1',
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['tv_embedded', 'mweb']
-            }
-        }
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(query, download=False)
-        video = info['entries'][0] if ('entries' in info and info['entries']) else info
-        stream_url = video.get('url')
-        if not stream_url:
-            return None
-        return {
-            "title": video.get('title', query),
-            "stream_url": stream_url,
-            "duration": video.get('duration', 60)
-        }
+    return {"video_id": vid, "title": title}
+
+def find_working_stream_url(video_id):
+    """Kiểm tra node Invidious nào đang hoạt động để lấy link MP4 proxy (itag=18)"""
+    for base in INVIDIOUS_INSTANCES:
+        test_url = f"{base}/latest_version?id={video_id}&itag=18"
+        try:
+            req = urllib.request.Request(test_url, method='HEAD', headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status in (200, 206, 302):
+                    return test_url
+        except Exception:
+            # Một số server chặn HEAD nhưng vẫn cho GET, thử đọc 1 byte đầu tiên
+            try:
+                req_get = urllib.request.Request(test_url, headers={'User-Agent': 'Mozilla/5.0', 'Range': 'bytes=0-1'})
+                with urllib.request.urlopen(req_get, timeout=5) as resp_get:
+                    if resp_get.status in (200, 206):
+                        return test_url
+            except Exception:
+                continue
+    return None
 
 @app.route('/')
 def index():
@@ -129,27 +115,28 @@ def search_video():
     query = query.strip()
 
     try:
-        # Ưu tiên lấy qua Piped API trước để tránh lỗi chặn IP Vercel
-        result = search_via_piped(query)
-        
-        # Nếu các node Piped bận thì thử lại bằng yt-dlp client tv_embedded
-        if not result:
-            result = search_via_ytdlp(query)
+        yt_info = search_youtube_id(query)
+        if not yt_info:
+            return jsonify({"error": "Khong tim thay video nao tren YouTube"}), 404
 
-        if not result or not result.get("stream_url"):
-            return jsonify({"error": "Khong lay duoc luong video luc nay, vui long thu lai"}), 500
+        video_id = yt_info["video_id"]
+        stream_url = find_working_stream_url(video_id)
+        if not stream_url:
+            return jsonify({"error": "Cac may chu proxy video dang ban, vui long thu lai sau 5s"}), 503
 
         state = {
             "query": query,
-            "title": result["title"],
-            "stream_url": result["stream_url"],
-            "duration": result["duration"],
+            "video_id": video_id,
+            "title": yt_info["title"],
+            "stream_url": stream_url,
+            "duration": 180,
             "current_t": 0.0
         }
         save_state(state)
 
         return jsonify({
             "status": "ok",
+            "video_id": video_id,
             "title": state["title"],
             "duration": state["duration"]
         })
@@ -168,15 +155,12 @@ def get_frame():
     except ValueError:
         t = 0.0
 
-    duration = float(state.get("duration") or 60)
-    if duration > 0 and t >= duration:
-        t = t % duration
-
     state["current_t"] = round(t, 2)
     save_state(state)
 
     cmd = [
         FFMPEG_BIN,
+        '-user_agent', 'Mozilla/5.0',
         '-ss', str(t),
         '-i', stream_url,
         '-frames:v', '1',
