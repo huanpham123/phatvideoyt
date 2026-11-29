@@ -2,3 +2,5 @@ Flask==3.0.3
 requests==2.32.3
 Pillow==10.4.0
 imageio-ffmpeg==0.5.1
+yt-dlp==2025.01.15
+gunicorn==23.0.0
