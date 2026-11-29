@@ -91,6 +91,8 @@
             border-color:#8b949e44}
   .tag.green{background:#3fb95022;color:var(--ok);
              border-color:#3fb95044}
+  .tag.red{background:#f8514922;color:var(--err);
+           border-color:#f8514944}
   .screen{
     width:100%;aspect-ratio:4/3;background:#000;
     border-radius:8px;border:1px solid var(--border);
@@ -109,6 +111,7 @@
   .preview-info{
     display:flex;justify-content:space-between;
     font-size:12px;color:var(--muted);margin-top:10px;
+    gap:8px;flex-wrap:wrap;
   }
   input[type=range]{
     width:100%;accent-color:var(--accent);margin:10px 0 4px;
@@ -124,6 +127,14 @@
   }
   .footer a{color:var(--accent);text-decoration:none}
   .footer a:hover{text-decoration:underline}
+  .progress-bar{
+    width:100%;height:3px;background:#21262d;
+    border-radius:2px;margin-top:8px;overflow:hidden;
+  }
+  .progress-bar .fill{
+    height:100%;background:var(--accent);
+    transition:width .2s ease-out;
+  }
 </style>
 </head>
 <body>
@@ -131,7 +142,7 @@
 <header>
   <h1>ESP32 YouTube → TFT 2.8"</h1>
   <span class="badge">320×240 JPEG</span>
-  <span class="badge purple">yt-dlp · Invidious · Piped · Thumb×5</span>
+  <span class="badge purple">Cloudflare Relay · FFmpeg · Storyboard</span>
 </header>
 
 <main>
@@ -182,6 +193,7 @@
       </span>
     </div>
     <input type="range" id="slider" min="0" max="100" value="0" step="0.1">
+    <div class="progress-bar"><div class="fill" id="progressFill" style="width:0%"></div></div>
     <div class="row">
       <button id="btnPrev">◀ -1s</button>
       <button id="btnNext">+1s ▶</button>
@@ -199,18 +211,49 @@
   "use strict";
   const $ = id => document.getElementById(id);
 
+  // ---------- STATE ----------
   let state = null;
   let duration = 0;
   let playing = false;
   let curT = 0;
   let timer = null;
   let lastBlobUrl = null;
+  let sourceKind = null;       // "stream" | "storyboard" | "thumbnail"
+  let errorCount = 0;
+  const MAX_ERRORS = 5;
 
+  // ---------- HELPERS ----------
   function setStatus(msg, cls){
     const el = $('status');
     if(!el) return;
     el.textContent = msg;
     el.className = 'status' + (cls ? ' ' + cls : '');
+  }
+
+  function setProgress(t){
+    const pct = duration > 0
+      ? Math.min(100, Math.max(0, (t / duration) * 100))
+      : 0;
+    $('progressFill').style.width = pct + '%';
+  }
+
+  function resetUI(){
+    $('vTitle').textContent = 'Đang chờ lệnh...';
+    $('vId').textContent = '—';
+    $('vDur').textContent = '0s';
+    $('vSrc').innerHTML = '—';
+    $('tNow').textContent = '0.0';
+    $('slider').value = 0;
+    $('frameKB').textContent = '0 KB';
+    $('frameSrc').style.display = 'none';
+    $('progressFill').style.width = '0%';
+    $('preview').style.display = 'none';
+    $('ph').style.display = 'flex';
+    if (lastBlobUrl) {
+      URL.revokeObjectURL(lastBlobUrl);
+      lastBlobUrl = null;
+    }
+    errorCount = 0;
   }
 
   // Fetch an toàn — không bao giờ throw "not valid JSON"
@@ -231,23 +274,6 @@
       return JSON.parse(text);
     } catch(e) {
       throw new Error('JSON hỏng: ' + text.slice(0, 150));
-    }
-  }
-
-  function resetUI(){
-    $('vTitle').textContent = 'Đang chờ lệnh...';
-    $('vId').textContent = '—';
-    $('vDur').textContent = '0s';
-    $('vSrc').innerHTML = '—';
-    $('tNow').textContent = '0.0';
-    $('slider').value = 0;
-    $('frameKB').textContent = '0 KB';
-    $('frameSrc').style.display = 'none';
-    $('preview').style.display = 'none';
-    $('ph').style.display = 'flex';
-    if (lastBlobUrl) {
-      URL.revokeObjectURL(lastBlobUrl);
-      lastBlobUrl = null;
     }
   }
 
@@ -272,6 +298,7 @@
     return tags.join('') || '—';
   }
 
+  // ---------- SEARCH ----------
   async function doSearch(){
     const q = $('q').value.trim();
     if (!q) {
@@ -301,6 +328,17 @@
       duration = j.duration || 0;
       curT = 0;
 
+      // Xác định loại source để chọn chế độ phát
+      if (j.has_stream) {
+        sourceKind = 'stream';
+      } else if (j.has_storyboard) {
+        sourceKind = 'storyboard';
+      } else if (j.has_thumbnail) {
+        sourceKind = 'thumbnail';
+      } else {
+        sourceKind = null;
+      }
+
       $('vTitle').textContent = j.title || 'Unknown';
       $('vId').textContent = j.video_id;
       $('vDur').textContent = (duration ? duration + 's' : 'không rõ');
@@ -308,26 +346,26 @@
 
       $('slider').max = Math.max(1, duration || 10);
       $('slider').value = 0;
+      setProgress(0);
 
-      // Thông báo theo nguồn dữ liệu
-      const thumbCount = j.thumbnail_count || 0;
-      if (j.has_storyboard) {
-        setStatus('Đã tải video. Đang phát storyboard thật...', 'ok');
-      } else if (j.has_stream) {
-        setStatus('Đã tải video. Đang phát stream...', 'ok');
-      } else if (thumbCount >= 5) {
+      // Status theo loại source
+      if (sourceKind === 'stream') {
         setStatus(
-          'Đang phát slideshow ' + thumbCount + ' khung hình ' +
-          '(YouTube chặn stream thật). Mỗi 2s đổi ảnh — ' +
-          'trông như video chuyển động chậm.',
-          'warn');
-      } else if (thumbCount >= 1) {
+          '✅ Đã lấy được STREAM video thật (' + duration + 's). ' +
+          'Đang phát...',
+          'ok');
+      } else if (sourceKind === 'storyboard') {
         setStatus(
-          'Chỉ có ' + thumbCount + ' thumbnail. Ảnh sẽ cycle chậm. ' +
-          'Xem /api/_debug để biết tại sao YouTube chặn.',
+          '✅ Đang phát storyboard thật — mỗi frame là ảnh ' +
+          'đúng mốc thời gian trong video.',
+          'ok');
+      } else if (sourceKind === 'thumbnail') {
+        setStatus(
+          '⚠️ Chỉ có thumbnail (YouTube chặn stream từ IP Vercel). ' +
+          'Cần cấu hình Cloudflare Worker để có video thật.',
           'warn');
       } else {
-        setStatus('Đã tải video nhưng không có frame nào.', 'warn');
+        setStatus('Không có frame nào để phát.', 'warn');
       }
 
       $('btnStop').disabled = false;
@@ -341,6 +379,7 @@
     }
   }
 
+  // ---------- STOP ----------
   function stop(){
     playing = false;
     if (timer) { clearTimeout(timer); timer = null; }
@@ -348,6 +387,7 @@
     setStatus('Đã dừng', 'warn');
   }
 
+  // ---------- FETCH FRAME ----------
   async function fetchFrame(t){
     if (!state) return false;
     const img = $('preview');
@@ -361,10 +401,21 @@
         const txt = await r.text();
         let msg = txt.slice(0, 120);
         try { msg = JSON.parse(txt).error || msg; } catch(_){}
-        setStatus('Frame lỗi: ' + msg, 'err');
+        errorCount++;
+        if (errorCount >= MAX_ERRORS) {
+          stop();
+          setStatus(
+            'Dừng sau ' + MAX_ERRORS + ' lỗi liên tiếp: ' + msg,
+            'err');
+        } else {
+          setStatus(
+            'Frame lỗi (' + errorCount + '/' + MAX_ERRORS + '): ' + msg,
+            'err');
+        }
         return false;
       }
 
+      errorCount = 0;   // reset khi OK
       const blob = await r.blob();
       const src = r.headers.get('X-Frame-Source') || '';
 
@@ -379,33 +430,54 @@
       if (src) {
         $('frameSrc').style.display = 'inline-block';
         $('frameSrc').textContent = src;
+        // Đổi màu theo nguồn
+        if (src === 'stream') {
+          $('frameSrc').style.background = '#3fb95022';
+          $('frameSrc').style.color = '#3fb950';
+          $('frameSrc').style.borderColor = '#3fb95044';
+        } else if (src === 'storyboard') {
+          $('frameSrc').style.background = '#2f81f722';
+          $('frameSrc').style.color = '#2f81f7';
+          $('frameSrc').style.borderColor = '#2f81f744';
+        } else {
+          $('frameSrc').style.background = '#8b949e22';
+          $('frameSrc').style.color = '#8b949e';
+          $('frameSrc').style.borderColor = '#8b949e44';
+        }
       } else {
         $('frameSrc').style.display = 'none';
       }
 
       $('tNow').textContent = t.toFixed(1);
       $('slider').value = t;
+      setProgress(t);
       return true;
 
     } catch(e) {
+      errorCount++;
       setStatus('Lỗi frame: ' + e.message, 'err');
       return false;
     }
   }
 
+  // ---------- LOOP ----------
   async function loop(){
     if (!playing) return;
     await fetchFrame(curT);
     if (!playing) return;
 
-    if (duration > 0) {
+    if (sourceKind === 'stream' || sourceKind === 'storyboard') {
       // Có duration thật → tăng 1s/frame (video 1fps)
-      curT += 1;
-      if (curT >= duration) curT = 0;
+      if (duration > 0) {
+        curT += 1;
+        if (curT >= duration) curT = 0;
+      } else {
+        curT += 1;
+      }
     } else {
-      // Không có duration → cycle 5 thumbnail (server cycle 2s/ảnh)
+      // Thumbnail → cycle 5 ảnh, 2s/ảnh
       curT += 2;
-      if (curT >= 10) curT = 0;  // 5 ảnh × 2s = 10s/vòng
+      if (curT >= 10) curT = 0;
     }
     timer = setTimeout(loop, 300);
   }
@@ -421,6 +493,7 @@
   $('slider').addEventListener('input', function(e){
     if (!state) return;
     curT = parseFloat(e.target.value) || 0;
+    setProgress(curT);
     if (playing) clearTimeout(timer);
     fetchFrame(curT).then(function(){
       if (playing) timer = setTimeout(loop, 300);
@@ -430,12 +503,14 @@
   $('btnPrev').onclick = function(){
     if (!state) return;
     curT = Math.max(0, curT - 1);
+    setProgress(curT);
     fetchFrame(curT);
   };
 
   $('btnNext').onclick = function(){
     if (!state) return;
     curT = Math.min(duration || curT + 1, curT + 1);
+    setProgress(curT);
     fetchFrame(curT);
   };
 
@@ -445,8 +520,14 @@
       setStatus('Server phản hồi không hợp lệ', 'err');
       return;
     }
-    const ytdlp = j.ytdlp_loaded ? ' [yt-dlp OK]' : ' [yt-dlp chưa cài]';
-    setStatus('Sẵn sàng' + ytdlp, j.ytdlp_loaded ? 'ok' : 'warn');
+    if (!j.worker_configured) {
+      setStatus(
+        '⚠️ Cloudflare Worker CHƯA cấu hình. ' +
+        'Sẽ chỉ có thumbnail. Sửa WORKER_URL trong api/index.py.',
+        'warn');
+      return;
+    }
+    setStatus('Sẵn sàng · Worker đã cấu hình ✅', 'ok');
   }).catch(function(e){
     setStatus('Server không phản hồi: ' + e.message, 'err');
   });
