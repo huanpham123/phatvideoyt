@@ -18,21 +18,29 @@ app = Flask(__name__, template_folder="../templates")
 
 SECRET = os.environ.get("STATE_SECRET",
                         "esp32-yt-tft-secret-key-2024").encode()
-CACHE_TTL = 300
 
-# ---------- Client configs ----------
-# Thứ tự ưu tiên: WEB_EMBEDDED → TVHTML5_SIMPLY → ANDROID_VR → IOS
+WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+          "AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/131.0.0.0 Safari/537.36")
+
+# Thứ tự client: WEB (không cần visitorData) → WEB_EMBEDDED → TVHTML5
+# → ANDROID (không phải VR) → IOS
 CLIENTS = [
+    {
+        "name": "WEB",
+        "id": 1,
+        "ver": "2.20241120.01.00",
+        "ua": WEB_UA,
+        "extra": {},
+        "need_visitor": False,
+    },
     {
         "name": "WEB_EMBEDDED_PLAYER",
         "id": 56,
         "ver": "1.20241120.01.00",
-        "ua": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-               "AppleWebKit/537.36 (KHTML, like Gecko) "
-               "Chrome/131.0.0.0 Safari/537.36"),
+        "ua": WEB_UA,
         "extra": {"clientScreen": "EMBED"},
-        "origin": "https://www.youtube.com",
-        "referer": "https://www.youtube.com/",
+        "need_visitor": True,
     },
     {
         "name": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -42,24 +50,20 @@ CLIENTS = [
                "AppleWebKit/537.36 (KHTML, like Gecko) "
                "SamsungBrowser/76.0 TV Safari/537.36"),
         "extra": {"clientScreen": "EMBED"},
-        "origin": "https://www.youtube.com",
-        "referer": "https://www.youtube.com/",
+        "need_visitor": False,
     },
     {
-        "name": "ANDROID_VR",
-        "id": 28,
-        "ver": "1.62.27",
-        "ua": ("com.google.android.apps.youtube.vr.oculus/1.62.27 "
-               "(Linux; U; Android 12; en_US) gzip"),
+        "name": "ANDROID",
+        "id": 3,
+        "ver": "19.29.37",
+        "ua": ("com.google.android.youtube/19.29.37 (Linux; U; "
+               "Android 12) gzip"),
         "extra": {
             "androidSdkVersion": 32,
-            "deviceMake": "Oculus",
-            "deviceModel": "Quest 3",
             "osName": "Android",
             "osVersion": "12",
         },
-        "origin": "https://www.youtube.com",
-        "referer": "https://www.youtube.com/",
+        "need_visitor": False,
     },
     {
         "name": "IOS",
@@ -73,14 +77,9 @@ CLIENTS = [
             "osName": "iPhone",
             "osVersion": "17.5.1.21F90",
         },
-        "origin": "https://www.youtube.com",
-        "referer": "https://www.youtube.com/",
+        "need_visitor": False,
     },
 ]
-
-WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-          "AppleWebKit/537.36 (KHTML, like Gecko) "
-          "Chrome/131.0.0.0 Safari/537.36")
 
 
 # ---------- State token ----------
@@ -103,17 +102,19 @@ def read_state(token: str) -> dict:
         return {}
 
 
-# ---------- Lấy thông tin trang watch (visitorData + apiKey) ----------
+# ---------- Web context ----------
 _ctx_cache = {"value": None, "ts": 0}
 
 
 def get_web_context(session: requests.Session) -> dict:
-    """Lấy visitorData, apiKey, clientVersion từ trang chủ YouTube."""
     now = time.time()
     if _ctx_cache["value"] and now - _ctx_cache["ts"] < 1800:
         return _ctx_cache["value"]
-    ctx = {"visitorData": "", "apiKey": "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
-           "clientVersion": "2.20241120.01.00"}
+    ctx = {
+        "visitorData": "",
+        "apiKey": "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+        "clientVersion": "2.20241120.01.00",
+    }
     try:
         r = session.get("https://www.youtube.com/",
                         timeout=10,
@@ -135,10 +136,9 @@ def get_web_context(session: requests.Session) -> dict:
     return ctx
 
 
-# ---------- Gọi InnerTube Player ----------
+# ---------- InnerTube player ----------
 def call_player(video_id: str, client: dict, ctx: dict,
                 session: requests.Session) -> dict | None:
-    """Gọi /youtubei/v1/player với 1 client cụ thể. Trả JSON hoặc None."""
     client_ctx = {
         "clientName": client["name"],
         "clientVersion": client["ver"],
@@ -147,7 +147,7 @@ def call_player(video_id: str, client: dict, ctx: dict,
         "utcOffsetMinutes": 0,
     }
     client_ctx.update(client["extra"])
-    if ctx.get("visitorData"):
+    if client["need_visitor"] and ctx.get("visitorData"):
         client_ctx["visitorData"] = ctx["visitorData"]
 
     body = {
@@ -166,11 +166,12 @@ def call_player(video_id: str, client: dict, ctx: dict,
         "User-Agent": client["ua"],
         "X-YouTube-Client-Name": str(client["id"]),
         "X-YouTube-Client-Version": client["ver"],
-        "Origin": client["origin"],
-        "Referer": client["referer"],
+        "Origin": "https://www.youtube.com",
+        "Referer": "https://www.youtube.com/",
         "Accept-Language": "en-US,en;q=0.9",
+        "X-Goog-Api-Format-Version": "2",
     }
-    if ctx.get("visitorData"):
+    if client["need_visitor"] and ctx.get("visitorData"):
         headers["X-Goog-Visitor-Id"] = ctx["visitorData"]
 
     url = ("https://www.youtube.com/youtubei/v1/player"
@@ -178,34 +179,34 @@ def call_player(video_id: str, client: dict, ctx: dict,
     try:
         r = session.post(url, json=body, headers=headers, timeout=20)
         if r.status_code != 200:
+            app.logger.warning("client %s -> HTTP %s: %s",
+                               client["name"], r.status_code,
+                               r.text[:200])
             return None
         return r.json()
-    except Exception:
+    except Exception as e:
+        app.logger.warning("client %s exception: %s", client["name"], e)
         return None
 
 
 def get_player_any(video_id: str, session: requests.Session) -> dict | None:
-    """Thử lần lượt tất cả client cho đến khi có playabilityStatus OK."""
     ctx = get_web_context(session)
-    last_err = ""
     for client in CLIENTS:
         pj = call_player(video_id, client, ctx, session)
         if not pj:
-            last_err = f"{client['name']}: no response"
             continue
         status = (pj.get("playabilityStatus") or {}).get("status")
         if status == "OK":
+            app.logger.info("client %s OK for %s",
+                            client["name"], video_id)
             return pj
         reason = (pj.get("playabilityStatus") or {}).get("reason", status)
-        last_err = f"{client['name']}: {reason}"
-        # Nếu là lỗi "video unavailable" thì thử client khác cũng vô ích
-        if reason and "unavailable" in str(reason).lower():
-            break
-    app.logger.warning("All clients failed for %s: %s", video_id, last_err)
+        app.logger.warning("client %s -> status=%s reason=%s",
+                           client["name"], status, reason)
     return None
 
 
-# ---------- Extract stream URL ----------
+# ---------- Extract ----------
 def extract_stream_url(player_json: dict) -> str | None:
     streaming = player_json.get("streamingData") or {}
     formats = (streaming.get("formats") or []) + \
@@ -223,7 +224,6 @@ def extract_stream_url(player_json: dict) -> str | None:
         f = by_itag.get(it)
         if f and f.get("url"):
             return f["url"]
-    # adaptive: chọn video/mp4 thấp nhất
     mp4 = [f for f in formats
            if "video/mp4" in (f.get("mimeType") or "") and f.get("url")]
     if mp4:
@@ -235,7 +235,6 @@ def extract_stream_url(player_json: dict) -> str | None:
     return None
 
 
-# ---------- Storyboard ----------
 def extract_storyboards(player_json: dict) -> list[dict]:
     try:
         spec = (player_json.get("storyboards") or {}) \
@@ -300,7 +299,7 @@ def storyboard_extract_frame(level: dict, t_seconds: float) -> bytes | None:
         crop.save(buf, format="JPEG", quality=72, optimize=True)
         return buf.getvalue()
     except Exception as e:
-        app.logger.warning("storyboard frame error: %s", e)
+        app.logger.warning("storyboard error: %s", e)
         return None
 
 
@@ -346,16 +345,14 @@ def ffmpeg_extract_frame(stream_url: str, t: float,
     return None
 
 
-# ---------- API routes ----------
+# ---------- Routes ----------
 def get_video_id(text: str) -> str | None:
     text = text.strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
         return text
     m = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/)"
                   r"([A-Za-z0-9_-]{11})", text)
-    if m:
-        return m.group(1)
-    return None
+    return m.group(1) if m else None
 
 
 @app.route("/")
@@ -367,11 +364,10 @@ def index():
 def api_search():
     q = request.args.get("q", "").strip()
     if not q:
-        return jsonify({"ok": False, "error": "Thiếu tham số q"}), 400
+        return jsonify({"ok": False, "error": "Thiếu q"}), 400
 
     video_id = get_video_id(q)
     if not video_id:
-        # Search YouTube
         try:
             s = requests.Session()
             s.headers.update({"User-Agent": WEB_UA,
@@ -385,7 +381,7 @@ def api_search():
             video_id = m.group(1)
         except Exception as e:
             return jsonify({"ok": False,
-                            "error": f"Tìm video lỗi: {e}"}), 500
+                            "error": f"Search lỗi: {e}"}), 500
 
     s = requests.Session()
     s.headers.update({"User-Agent": WEB_UA,
@@ -395,8 +391,10 @@ def api_search():
     if pj is None:
         return jsonify({
             "ok": False,
-            "error": ("YouTube từ chối mọi client. IP Vercel có thể đã bị "
-                      "chặn tạm thời. Thử lại sau 1–2 phút."),
+            "error": ("YouTube từ chối mọi client (đã thử WEB, "
+                      "WEB_EMBEDDED, TVHTML5, ANDROID, IOS). "
+                      "IP Vercel có thể đang bị chặn, thử lại sau 1–2 "
+                      "phút hoặc đổi region deployment."),
             "video_id": video_id,
         }), 502
 
@@ -410,8 +408,7 @@ def api_search():
     if not stream_url and not sb_levels:
         return jsonify({
             "ok": False,
-            "error": ("Video có player OK nhưng không có stream URL lẫn "
-                      "storyboard. Có thể video bị giới hạn vùng."),
+            "error": "Không có stream URL lẫn storyboard.",
             "video_id": video_id,
         }), 502
 
@@ -427,13 +424,11 @@ def api_search():
                        for L in sb_levels],
         }
 
-    state_payload = {
+    token = make_state({
         "v": video_id, "t": title, "d": length,
-        "s": stream_url or "",
-        "sb": sb_info,
+        "s": stream_url or "", "sb": sb_info,
         "ts": int(time.time()),
-    }
-    token = make_state(state_payload)
+    })
 
     return jsonify({
         "ok": True,
@@ -456,15 +451,14 @@ def api_frame():
 
     payload = read_state(token)
     if not payload:
-        return jsonify({"ok": False,
-                        "error": "State không hợp lệ"}), 400
+        return jsonify({"ok": False, "error": "State không hợp lệ"}), 400
 
     stream_url = payload.get("s") or ""
     sb_info = payload.get("sb")
     img_bytes = None
     source = ""
 
-    # Ưu tiên storyboard trước (nhanh, không cần FFmpeg, không bị IP block)
+    # Storyboard trước — nhanh, không cần FFmpeg
     if sb_info and sb_info.get("levels"):
         lvls = sb_info["levels"]
         target = next((L for L in lvls
@@ -473,7 +467,6 @@ def api_frame():
         if img_bytes:
             source = "storyboard"
 
-    # Nếu storyboard fail và có stream thì thử FFmpeg
     if img_bytes is None and stream_url:
         img_bytes = ffmpeg_extract_frame(stream_url, t_sec, quality=12)
         if img_bytes:
