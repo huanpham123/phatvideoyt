@@ -33,13 +33,12 @@ def _handle_exc(e):
 
 SECRET = os.environ.get("STATE_SECRET",
                         "esp32-yt-tft-secret-key-2024").encode()
-
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
 
 
-# ---------- State ----------
+# ---------- STATE ----------
 def make_state(payload):
     raw = json.dumps(payload, separators=(",", ":")).encode()
     sig = hmac.new(SECRET, raw, hashlib.sha256).digest()[:16]
@@ -59,25 +58,19 @@ def read_state(token):
         return {}
 
 
-# ==================== 1) yt-dlp ====================
+# ==================== yt-dlp ====================
 def fetch_via_ytdlp(vid):
     if yt_dlp is None:
         return None
     opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'skip_download': True,
-        'noplaylist': True,
-        'nocheckcertificate': True,
-        'cachedir': False,
-        'noprogress': True,
-        'socket_timeout': 6,
+        'quiet': True, 'no_warnings': True, 'skip_download': True,
+        'noplaylist': True, 'nocheckcertificate': True,
+        'cachedir': False, 'noprogress': True, 'socket_timeout': 6,
         'format': 'worst[ext=mp4]/worst[height<=360]/worst',
         'extractor_args': {
             'youtube': {
-                'player_client': ['android', 'ios',
-                                  'tv_embedded', 'web_creator',
-                                  'mweb'],
+                'player_client': ['android', 'ios', 'tv_embedded',
+                                  'web_creator', 'mweb'],
                 'player_skip': ['configs'],
             }
         },
@@ -98,20 +91,18 @@ def fetch_via_ytdlp(vid):
         if not stream_url:
             return None
         return {
-            "ok": True,
-            "source": "ytdlp",
+            "ok": True, "source": "ytdlp",
             "title": info.get('title', 'Unknown'),
             "duration": int(info.get('duration') or 0),
-            "stream_url": stream_url,
-            "storyboards": [],
-            "thumb": None,
+            "stream_url": stream_url, "storyboards": [],
+            "thumb": None, "thumbs": {},
         }
     except Exception as e:
         app.logger.warning("ytdlp err: %s", str(e)[:200])
         return None
 
 
-# ==================== 2) Invidious dynamic ====================
+# ==================== Invidious ====================
 _INV_CACHE = {"list": None, "ts": 0}
 
 
@@ -122,7 +113,7 @@ def get_invidious_instances():
     instances = []
     try:
         r = requests.get("https://api.invidious.io/instances.json",
-                        timeout=3, headers={"User-Agent": "Mozilla/5.0"})
+                        timeout=4, headers={"User-Agent": WEB_UA})
         data = r.json()
         for name, info in data:
             if (isinstance(info, dict)
@@ -136,28 +127,28 @@ def get_invidious_instances():
 
     if not instances:
         instances = [
-            "https://yewtu.be",
-            "https://invidious.nerdvpn.de",
+            "https://yewtu.be", "https://invidious.nerdvpn.de",
             "https://invidious.privacyredirect.com",
-            "https://iv.melmac.space",
-            "https://invidious.f5.si",
+            "https://iv.melmac.space", "https://invidious.f5.si",
+            "https://inv.nadeko.net", "https://invidious.nerdvpn.de",
+            "https://invidious.jing.rocks", "https://iv.datura.network",
         ]
-    _INV_CACHE["list"] = instances[:8]
+    _INV_CACHE["list"] = instances[:10]
     _INV_CACHE["ts"] = now
     return _INV_CACHE["list"]
 
 
-def _try_invidious(inst, vid):
+def _try_invidious(inst, vid, timeout=5):
     try:
         r = requests.get(f"{inst}/api/v1/videos/{vid}",
-                        timeout=4, headers={"User-Agent": "Mozilla/5.0"})
+                        timeout=timeout,
+                        headers={"User-Agent": WEB_UA})
         if r.status_code != 200:
             return None
         j = r.json()
         if not j.get('title') or j.get('error'):
             return None
 
-        # Stream URL
         stream_url = None
         for f in ((j.get('formatStreams') or [])
                   + (j.get('adaptiveFormats') or [])):
@@ -168,14 +159,19 @@ def _try_invidious(inst, vid):
                 if stream_url is None:
                     stream_url = f['url']
 
-        # Storyboards (Invidious template URL có sẵn $L / $N)
         storyboards = []
         for sb in (j.get('storyboards') or []):
             tpl = sb.get('templateUrl')
             if not tpl:
                 continue
+            # Tách sqp sig ra khỏi base
             if '?' in tpl:
-                base, sig = tpl.split('?', 1)
+                base, query = tpl.split('?', 1)
+                # query có thể là "sqp=xxx" hoặc "xxx"
+                if '=' in query:
+                    sig = query.split('=', 1)[1]
+                else:
+                    sig = query
             else:
                 base, sig = tpl, ''
             storyboards.append({
@@ -186,24 +182,30 @@ def _try_invidious(inst, vid):
                 "cols": sb.get('columns', 5),
                 "rows": sb.get('rows', 5),
                 "interval": sb.get('interval', 2000),
-                "name": "sb",
-                "sig": sig,
-                "base": base,
+                "name": "sb", "sig": sig, "base": base,
             })
 
-        thumb = None
-        thumbs = j.get('videoThumbnails') or []
-        if thumbs:
-            thumb = thumbs[0].get('url')
+        thumbs = {}
+        for t in (j.get('videoThumbnails') or []):
+            q = t.get('quality', '')
+            if q == 'maxresdefault' or q == 'maxres':
+                thumbs['maxres'] = t.get('url')
+            elif q == 'sddefault':
+                thumbs['sd'] = t.get('url')
+            elif q == 'hqdefault' or q == 'high':
+                thumbs['hq'] = t.get('url')
+            elif q == 'mqdefault' or q == 'medium':
+                thumbs['mq'] = t.get('url')
 
         return {
-            "ok": True,
-            "source": f"invidious:{inst.split('//')[1]}",
+            "ok": True, "source": f"invidious:{inst.split('//')[1]}",
             "title": j.get('title', 'Unknown'),
             "duration": int(j.get('lengthSeconds') or 0),
             "stream_url": stream_url,
             "storyboards": storyboards,
-            "thumb": thumb,
+            "thumb": thumbs.get('hq') or thumbs.get('sd')
+                     or thumbs.get('mq'),
+            "thumbs": {k: v for k, v in thumbs.items() if v},
         }
     except Exception:
         return None
@@ -215,12 +217,15 @@ def fetch_via_invidious(vid, budget=6.0):
         return None
     start = time.time()
     with ThreadPoolExecutor(max_workers=len(instances)) as ex:
-        futures = {ex.submit(_try_invidious, inst, vid): inst
+        futures = {ex.submit(_try_invidious, inst, vid, 5): inst
                    for inst in instances}
         try:
             for fut in as_completed(futures, timeout=budget):
-                res = fut.result()
-                if res:
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = None
+                if res and (res['storyboards'] or res['stream_url']):
                     for f in futures:
                         if not f.done():
                             f.cancel()
@@ -232,29 +237,143 @@ def fetch_via_invidious(vid, budget=6.0):
     return None
 
 
-# ==================== 3) Thumbnail fallback ====================
-def fetch_thumbnail_only(vid):
-    for q in ("maxresdefault", "sddefault", "hqdefault", "mqdefault"):
-        url = f"https://i.ytimg.com/vi/{vid}/{q}.jpg"
+# ==================== Piped ====================
+PIPED_INSTANCES = [
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+    "https://pipedapi.reallyaweso.me",
+    "https://pipedapi.ducks.party",
+    "https://pipedapi.darkness.services",
+    "https://pipedapi.nosebs.ru",
+    "https://pipedapi.leptons.xyz",
+]
+
+
+def _try_piped(inst, vid, timeout=5):
+    try:
+        r = requests.get(f"{inst}/streams/{vid}", timeout=timeout,
+                        headers={"User-Agent": WEB_UA})
+        if r.status_code != 200:
+            return None
+        j = r.json()
+        if not j or j.get('error') or not j.get('title'):
+            return None
+
+        stream_url = None
+        for s in (j.get('videoStreams') or []):
+            if s.get('url'):
+                stream_url = s['url']
+                if s.get('itag') == 18:
+                    break
+
+        storyboards = []
+        for i, sb in enumerate(j.get('storyboards') or []):
+            tpl = sb.get('url')
+            if not tpl:
+                continue
+            if '?' in tpl:
+                base, query = tpl.split('?', 1)
+                sig = (query.split('=', 1)[1]
+                       if '=' in query else query)
+            else:
+                base, sig = tpl, ''
+            storyboards.append({
+                "level": i,
+                "w": sb.get('thumbnailWidth', 160),
+                "h": sb.get('thumbnailHeight', 90),
+                "count": sb.get('thumbnailCount', 100),
+                "cols": sb.get('columns', 5),
+                "rows": sb.get('rows', 5),
+                "interval": sb.get('interval', 2000),
+                "name": "sb", "sig": sig, "base": base,
+            })
+
+        thumbs = {}
+        if j.get('thumbnailUrl'):
+            thumbs['hq'] = j['thumbnailUrl']
+
+        return {
+            "ok": True, "source": f"piped:{inst.split('//')[1]}",
+            "title": j.get('title', 'Unknown'),
+            "duration": int(j.get('duration') or 0),
+            "stream_url": stream_url,
+            "storyboards": storyboards,
+            "thumb": thumbs.get('hq'),
+            "thumbs": thumbs,
+        }
+    except Exception:
+        return None
+
+
+def fetch_via_piped(vid, budget=5.0):
+    if not PIPED_INSTANCES:
+        return None
+    start = time.time()
+    with ThreadPoolExecutor(max_workers=len(PIPED_INSTANCES)) as ex:
+        futures = {ex.submit(_try_piped, inst, vid, 5): inst
+                   for inst in PIPED_INSTANCES}
         try:
-            r = requests.head(url, timeout=3,
-                            headers={"User-Agent": WEB_UA})
-            if r.status_code == 200:
-                return {
-                    "ok": True,
-                    "source": "thumbnail",
-                    "title": f"Video {vid}",
-                    "duration": 0,
-                    "stream_url": None,
-                    "storyboards": [],
-                    "thumb": url,
-                }
+            for fut in as_completed(futures, timeout=budget):
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = None
+                if res and (res['storyboards'] or res['stream_url']):
+                    for f in futures:
+                        if not f.done():
+                            f.cancel()
+                    return res
+                if time.time() - start > budget:
+                    break
         except Exception:
             pass
     return None
 
 
-# ==================== 4) oEmbed (kiểm tra video tồn tại) ====================
+# ==================== Thumbnail multi ====================
+def fetch_thumbnail_multi(vid):
+    """
+    YouTube có 5 thumbnail: 0.jpg (0%), 1.jpg (25%), 2.jpg (50%),
+    3.jpg (75%), hqdefault.jpg (50% chất lượng cao).
+    Dùng 5 ảnh này để tạo 'fake motion' khi cycle.
+    """
+    urls = {
+        "0": f"https://i.ytimg.com/vi/{vid}/0.jpg",
+        "1": f"https://i.ytimg.com/vi/{vid}/1.jpg",
+        "2": f"https://i.ytimg.com/vi/{vid}/2.jpg",
+        "3": f"https://i.ytimg.com/vi/{vid}/3.jpg",
+        "hq": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        "maxres": f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+    }
+    available = {}
+
+    def check(item):
+        key, url = item
+        try:
+            r = requests.head(url, timeout=3,
+                            headers={"User-Agent": WEB_UA})
+            if r.status_code == 200:
+                return key, url
+        except Exception:
+            pass
+        return None
+
+    with ThreadPoolExecutor(max_workers=len(urls)) as ex:
+        for res in ex.map(check, urls.items()):
+            if res:
+                available[res[0]] = res[1]
+
+    if not available:
+        return None
+    return {
+        "ok": True, "source": "thumbnail_x5",
+        "title": None, "duration": 0,
+        "stream_url": None, "storyboards": [],
+        "thumb": available.get('hq') or available.get('maxres'),
+        "thumbs": available,
+    }
+
+
 def oembed_title(vid):
     try:
         r = requests.get(
@@ -269,9 +388,12 @@ def oembed_title(vid):
 
 
 # ==================== Tổng hợp ====================
-def fetch_video_data(vid, budget=8.0):
+def fetch_video_data(vid, budget=9.0):
     start = time.time()
     attempts = {}
+
+    def remaining():
+        return max(1.5, budget - (time.time() - start))
 
     # 1) yt-dlp
     if yt_dlp:
@@ -282,42 +404,53 @@ def fetch_video_data(vid, budget=8.0):
                 return r
             attempts["ytdlp"] = "fail"
         except Exception as e:
-            attempts["ytdlp"] = str(e)[:120]
+            attempts["ytdlp"] = str(e)[:100]
     else:
         attempts["ytdlp"] = "not_installed"
 
-    # 2) Invidious
-    remaining = max(2.0, budget - (time.time() - start))
+    # 2) Invidious + Piped song song
     try:
-        r = fetch_via_invidious(vid, budget=remaining)
-        if r:
-            r["elapsed"] = round(time.time() - start, 2)
-            return r
-        attempts["invidious"] = "all_instances_fail"
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_inv = ex.submit(fetch_via_invidious, vid,
+                            min(6.0, remaining()))
+            f_pip = ex.submit(fetch_via_piped, vid,
+                            min(5.0, remaining()))
+            inv = pip = None
+            try:
+                inv = f_inv.result(timeout=remaining())
+            except Exception:
+                pass
+            if inv:
+                inv["elapsed"] = round(time.time() - start, 2)
+                return inv
+            try:
+                pip = f_pip.result(timeout=remaining())
+            except Exception:
+                pass
+            if pip:
+                pip["elapsed"] = round(time.time() - start, 2)
+                return pip
+        attempts["invidious"] = "fail"
+        attempts["piped"] = "fail"
     except Exception as e:
-        attempts["invidious"] = str(e)[:120]
+        attempts["aggregator"] = str(e)[:100]
 
-    # 3) oEmbed để xác nhận video tồn tại
+    # 3) Thumbnail multi (LUÔN thành công nếu video tồn tại)
     title_o = oembed_title(vid)
-    attempts["oembed_title"] = title_o or "fail"
-
-    # 4) Thumbnail (luôn thành công)
-    r = fetch_thumbnail_only(vid)
+    attempts["oembed"] = title_o or "fail"
+    r = fetch_thumbnail_multi(vid)
     if r:
         if title_o:
             r["title"] = title_o
         r["elapsed"] = round(time.time() - start, 2)
         return r
 
-    return {
-        "ok": False,
-        "code": "ALL_FAILED",
-        "error": "Không lấy được dữ liệu video.",
-        "attempts": attempts,
-    }
+    return {"ok": False, "code": "ALL_FAILED",
+            "error": "Không lấy được bất kỳ dữ liệu nào.",
+            "attempts": attempts}
 
 
-# ==================== Storyboard frame ====================
+# ==================== Frame render ====================
 def storyboard_extract_frame(level, t_seconds):
     try:
         interval = level["interval"] / 1000.0
@@ -332,7 +465,7 @@ def storyboard_extract_frame(level, t_seconds):
                .replace("$L", str(level["level"]))
                .replace("$N", str(idx // per_sheet)))
         if level["sig"]:
-            url = f"{url}?{level['sig']}"
+            url = f"{url}?sqp={quote(level['sig'])}"
         r = requests.get(url, timeout=6, headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
@@ -354,15 +487,44 @@ def thumbnail_to_frame(thumb_url):
                         headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
+        # Crop center sang 4:3 để fill khung, không méo
+        w, h = img.size
+        target_ar = 320 / 240  # 1.333
+        cur_ar = w / h
+        if cur_ar > target_ar:
+            new_w = int(h * target_ar)
+            left = (w - new_w) // 2
+            img = img.crop((left, 0, left + new_w, h))
+        else:
+            new_h = int(w / target_ar)
+            top = (h - new_h) // 2
+            img = img.crop((0, top, w, top + new_h))
         img = img.resize((320, 240), Image.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=72, optimize=True)
         return buf.getvalue()
     except Exception as e:
-        app.logger.warning("thumbnail err: %s", e)
+        app.logger.warning("thumb err: %s", e)
         return None
 
 
+def thumbnail_frame_from_state(thumbs, t_sec):
+    """
+    Cycle qua 5 thumbnail để tạo 'fake motion' 0.5 fps.
+    Thứ tự: 0 -> 1 -> 2 -> 3 -> hq -> 0 -> ...
+    Mỗi ảnh giữ 2s.
+    """
+    if not thumbs:
+        return None
+    order = ["0", "1", "2", "3", "hq", "maxres"]
+    available = [k for k in order if k in thumbs]
+    if not available:
+        return None
+    idx = int(t_sec / 2.0) % len(available)
+    return thumbnail_to_frame(thumbs[available[idx]])
+
+
+# ==================== Routes ====================
 def get_video_id(text):
     text = text.strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
@@ -372,7 +534,6 @@ def get_video_id(text):
     return m.group(1) if m else None
 
 
-# ==================== Routes ====================
 @app.route("/")
 @app.route("/index.html")
 def index():
@@ -396,6 +557,19 @@ def api_debug():
     t0 = time.time()
     result = fetch_video_data(vid)
     result["total_elapsed"] = round(time.time() - t0, 2)
+    # Không trả stream_url/storyboard details quá dài
+    if result.get("stream_url"):
+        result["stream_url_preview"] = result["stream_url"][:120]
+        result["stream_url"] = "(hidden)"
+    if result.get("storyboards"):
+        result["storyboards_count"] = len(result["storyboards"])
+        result["storyboards"] = [
+            {k: v for k, v in sb.items() if k != "base"}
+            for sb in result["storyboards"]
+        ]
+    if result.get("thumbs"):
+        result["thumbs_keys"] = list(result["thumbs"].keys())
+        result["thumbs"] = "(hidden)"
     return jsonify(result)
 
 
@@ -437,6 +611,7 @@ def api_search():
         "v": video_id, "t": data["title"], "d": data["duration"],
         "s": data.get("stream_url") or "",
         "sb": sb_info,
+        "thumbs": data.get("thumbs") or {},
         "thumb": data.get("thumb") or "",
         "ts": int(time.time()),
     })
@@ -448,7 +623,8 @@ def api_search():
         "duration": data["duration"],
         "has_stream": bool(data.get("stream_url")),
         "has_storyboard": bool(sb_info),
-        "has_thumbnail": bool(data.get("thumb")),
+        "has_thumbnail": bool(data.get("thumb") or data.get("thumbs")),
+        "thumbnail_count": len(data.get("thumbs") or {}),
         "source": data.get("source"),
         "elapsed": data.get("elapsed"),
         "state": token,
@@ -468,9 +644,10 @@ def api_frame():
         return jsonify({"ok": False, "error": "State không hợp lệ"}), 400
 
     sb_info = payload.get("sb")
-    thumb = payload.get("thumb") or ""
+    thumbs = payload.get("thumbs") or {}
+    thumb_single = payload.get("thumb") or ""
 
-    # 1) Storyboard
+    # 1) Storyboard (mượt nhất)
     if sb_info and sb_info.get("levels"):
         lvls = sb_info["levels"]
         target = next((L for L in lvls
@@ -482,9 +659,18 @@ def api_frame():
             resp.headers["Cache-Control"] = "no-store"
             return resp
 
-    # 2) Thumbnail
-    if thumb:
-        img = thumbnail_to_frame(thumb)
+    # 2) Thumbnail multi (fake motion 0.5 fps)
+    if thumbs:
+        img = thumbnail_frame_from_state(thumbs, t_sec)
+        if img:
+            resp = Response(img, mimetype="image/jpeg")
+            resp.headers["X-Frame-Source"] = "thumbnail_x5"
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+    # 3) Thumbnail đơn
+    if thumb_single:
+        img = thumbnail_to_frame(thumb_single)
         if img:
             resp = Response(img, mimetype="image/jpeg")
             resp.headers["X-Frame-Source"] = "thumbnail"
