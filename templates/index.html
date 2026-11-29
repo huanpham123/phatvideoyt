@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32 YouTube TFT Server</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --card: #1a1d27;
+      --border: #2a2f3d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+    .container {
+      width: 100%;
+      max-width: 480px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.4);
+    }
+    h1 { font-size: 1.2rem; margin-bottom: 6px; }
+    p.sub { font-size: 0.85rem; color: var(--muted); margin-bottom: 18px; }
+    .search-box {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    input {
+      flex: 1;
+      background: #0d1017;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 0.92rem;
+      outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    button:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .tft-preview {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #000;
+      border: 2px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      margin-bottom: 14px;
+      position: relative;
+    }
+    .tft-preview img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    .badge {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: rgba(0,0,0,0.75);
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      color: #38bdf8;
+      border: 1px solid var(--border);
+    }
+    .info {
+      font-size: 0.85rem;
+      line-height: 1.5;
+      background: #12151e;
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .info span { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>ESP32 YouTube → TFT 2.8" Server</h1>
+    <p class="sub">Luồng API chuẩn bị khung hình JPEG 320×240 cho ESP32</p>
+
+    <div class="search-box">
+      <input type="text" id="queryInput" placeholder="Nhập tên video YouTube..." />
+      <button id="searchBtn" onclick="searchVideo()">Tải</button>
+    </div>
+
+    <div class="tft-preview">
+      <span class="badge" id="timeBadge">320×240 • 0.0s</span>
+      <img id="frameImg" alt="Khung hình TFT" src="" style="display:none;" />
+      <span id="placeholderText" style="color: var(--muted); font-size: 0.85rem;">Chưa có khung hình</span>
+    </div>
+
+    <div class="info">
+      <div><span>Video:</span> <strong id="videoTitle">Đang chờ lệnh...</strong></div>
+      <div><span>Thời lượng:</span> <strong id="videoDuration">0s</strong></div>
+      <div><span>Trạng thái:</span> <strong id="statusText" style="color:#4ade80;">Sẵn sàng</strong></div>
+    </div>
+  </div>
+
+  <script>
+    let isPlayingWebPreview = false;
+    let currentT = 0.0;
+    let duration = 0;
+
+    async function searchVideo() {
+      const q = document.getElementById('queryInput').value.trim();
+      if (!q) return;
+
+      const btn = document.getElementById('searchBtn');
+      const status = document.getElementById('statusText');
+      btn.disabled = true;
+      status.textContent = 'Đang tìm & trích xuất luồng YouTube...';
+      status.style.color = '#facc15';
+
+      try {
+        const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+        const data = await res.json();
+        if (data.status === 'ok') {
+          document.getElementById('videoTitle').textContent = data.title;
+          document.getElementById('videoDuration').textContent = data.duration + 's';
+          duration = data.duration;
+          currentT = 0.0;
+          status.textContent = 'Đã sẵn sàng phát cho ESP32!';
+          status.style.color = '#4ade80';
+          fetchSingleFrame(0.0);
+        } else {
+          status.textContent = 'Lỗi: ' + (data.error || 'Không rõ');
+          status.style.color = '#f87171';
+        }
+      } catch (err) {
+        status.textContent = 'Lỗi kết nối server';
+        status.style.color = '#f87171';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function fetchSingleFrame(t) {
+      const img = document.getElementById('frameImg');
+      const placeholder = document.getElementById('placeholderText');
+      img.onload = () => {
+        placeholder.style.display = 'none';
+        img.style.display = 'block';
+        document.getElementById('timeBadge').textContent = `320×240 • ${t.toFixed(1)}s`;
+      };
+      img.src = `/api/frame?t=${t}&_=${Date.now()}`;
+    }
+
+    // Tự động đồng bộ trạng thái nếu ESP32 gửi lệnh qua COM
+    setInterval(async () => {
+      try {
+        const res = await fetch('/api/status');
+        const st = await res.json();
+        if (st.stream_url) {
+          document.getElementById('videoTitle').textContent = st.title;
+          document.getElementById('videoDuration').textContent = st.duration + 's';
+          if (st.current_t !== currentT) {
+            currentT = st.current_t;
+            fetchSingleFrame(currentT);
+          }
+        }
+      } catch (e) {}
+    }, 2000);
+  </script>
+</body>
+</html>
