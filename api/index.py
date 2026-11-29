@@ -16,22 +16,13 @@ from PIL import Image
 
 app = Flask(__name__, template_folder="../templates")
 
-# ============================================================
-#  QUAN TRỌNG: Vercel gọi file này qua path /api/index
-#  → PATH_INFO có thể là "/api/index/api/search"
-#  → hoặc "/api/index" (khi user gọi /api/search thì Vercel
-#    rewrite nội bộ, nhưng với cấu hình auto-route thì KHÔNG).
-#  → Ta chuẩn hóa path: bỏ prefix /api/index để Flask match.
-# ============================================================
+# ---- Path normalization cho Vercel ----
 @app.before_request
 def _normalize_path():
     p = request.path or "/"
-    # Nếu path bắt đầu bằng /api/index → strip
     for prefix in ("/api/index", "/api/index.py"):
         if p == prefix or p.startswith(prefix + "/"):
-            rest = p[len(prefix):]
-            if not rest:
-                rest = "/"
+            rest = p[len(prefix):] or "/"
             request.environ["PATH_INFO"] = rest
             return
 
@@ -43,60 +34,29 @@ WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
 
+# ---- Innertube clients (chỉ dùng làm backup cuối) ----
 CLIENTS = [
-    {
-        "name": "WEB",
-        "id": 1,
-        "ver": "2.20241120.01.00",
-        "ua": WEB_UA,
-        "extra": {},
-        "need_visitor": False,
-    },
-    {
-        "name": "WEB_EMBEDDED_PLAYER",
-        "id": 56,
-        "ver": "1.20241120.01.00",
-        "ua": WEB_UA,
-        "extra": {"clientScreen": "EMBED"},
-        "need_visitor": True,
-    },
-    {
-        "name": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        "id": 85,
-        "ver": "2.0",
-        "ua": ("Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) "
-               "AppleWebKit/537.36 (KHTML, like Gecko) "
-               "SamsungBrowser/76.0 TV Safari/537.36"),
-        "extra": {"clientScreen": "EMBED"},
-        "need_visitor": False,
-    },
-    {
-        "name": "ANDROID",
-        "id": 3,
-        "ver": "19.29.37",
-        "ua": ("com.google.android.youtube/19.29.37 (Linux; U; "
-               "Android 12) gzip"),
-        "extra": {
-            "androidSdkVersion": 32,
-            "osName": "Android",
-            "osVersion": "12",
-        },
-        "need_visitor": False,
-    },
-    {
-        "name": "IOS",
-        "id": 5,
-        "ver": "19.29.1",
-        "ua": ("com.google.ios.youtube/19.29.1 (iPhone16,2; "
-               "U; CPU iOS 17_5_1 like Mac OS X;)"),
-        "extra": {
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "osName": "iPhone",
-            "osVersion": "17.5.1.21F90",
-        },
-        "need_visitor": False,
-    },
+    {"name": "WEB", "id": 1, "ver": "2.20241120.01.00",
+     "ua": WEB_UA, "extra": {}, "need_visitor": False},
+    {"name": "WEB_EMBEDDED_PLAYER", "id": 56,
+     "ver": "1.20241120.01.00", "ua": WEB_UA,
+     "extra": {"clientScreen": "EMBED"}, "need_visitor": True},
+    {"name": "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "id": 85, "ver": "2.0",
+     "ua": ("Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "SamsungBrowser/76.0 TV Safari/537.36"),
+     "extra": {"clientScreen": "EMBED"}, "need_visitor": False},
+    {"name": "ANDROID", "id": 3, "ver": "19.29.37",
+     "ua": ("com.google.android.youtube/19.29.37 (Linux; U; "
+            "Android 12) gzip"),
+     "extra": {"androidSdkVersion": 32, "osName": "Android",
+               "osVersion": "12"}, "need_visitor": False},
+    {"name": "IOS", "id": 5, "ver": "19.29.1",
+     "ua": ("com.google.ios.youtube/19.29.1 (iPhone16,2; "
+            "U; CPU iOS 17_5_1 like Mac OS X;)"),
+     "extra": {"deviceMake": "Apple", "deviceModel": "iPhone16,2",
+               "osName": "iPhone", "osVersion": "17.5.1.21F90"},
+     "need_visitor": False},
 ]
 
 
@@ -120,7 +80,134 @@ def read_state(token: str) -> dict:
         return {}
 
 
-# ---------- Web context ----------
+# ---------- Session với cookie bypass consent ----------
+def new_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": WEB_UA,
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    # Bypass trang consent EU
+    s.cookies.set("CONSENT", "YES+cb.20210328-17-p0.en+FX+000",
+                  domain=".youtube.com")
+    s.cookies.set("SOCS", "CAI", domain=".youtube.com")
+    s.cookies.set("PREF", "hl=en&gl=US", domain=".youtube.com")
+    return s
+
+
+# ---------- Extract player JSON từ HTML ----------
+_YT_PLAYER_PATTERNS = [
+    r'var\s+ytInitialPlayerResponse\s*=\s*(\{.+?\});',
+    r'ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;',
+    r'"ytInitialPlayerResponse"\s*:\s*(\{.+?\})\s*,\s*"ytInitialData"',
+    r'ytInitialPlayerResponse"?\s*[:=]\s*(\{.+?\})\s*[,;]',
+]
+
+
+def _extract_json_from_html(html: str) -> dict | None:
+    """Thử nhiều pattern để lấy ytInitialPlayerResponse."""
+    for pat in _YT_PLAYER_PATTERNS:
+        m = re.search(pat, html, re.DOTALL)
+        if not m:
+            continue
+        raw = m.group(1)
+        # Cân bằng ngoặc nếu regex bắt thiếu
+        depth = 0
+        end = 0
+        for i, ch in enumerate(raw):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end == 0:
+            continue
+        candidate = raw[:end]
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+# ---------- Scrape watch page ----------
+def scrape_watch_page(video_id: str,
+                      session: requests.Session) -> dict | None:
+    try:
+        url = f"https://www.youtube.com/watch?v={video_id}&hl=en&gl=US"
+        r = session.get(url, timeout=20, headers={
+            "Accept": ("text/html,application/xhtml+xml,application/xml;"
+                       "q=0.9,image/webp,*/*;q=0.8"),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.youtube.com/",
+            "Upgrade-Insecure-Requests": "1",
+        })
+        if r.status_code != 200:
+            app.logger.warning("watch_page HTTP %s", r.status_code)
+            return None
+        # Phát hiện consent page
+        if ("Before you continue" in r.text
+                or "consent.youtube.com" in r.text):
+            app.logger.warning("watch_page gặp consent wall")
+            return None
+        pj = _extract_json_from_html(r.text)
+        if pj and pj.get("videoDetails"):
+            return pj
+        return None
+    except Exception as e:
+        app.logger.warning("watch_page error: %s", e)
+        return None
+
+
+# ---------- Scrape embed page ----------
+def scrape_embed_page(video_id: str,
+                      session: requests.Session) -> dict | None:
+    try:
+        url = f"https://www.youtube.com/embed/{video_id}?hl=en&gl=US"
+        r = session.get(url, timeout=20, headers={
+            "Accept": ("text/html,application/xhtml+xml,application/"
+                       "xml;q=0.9,*/*;q=0.8"),
+            "Referer": "https://www.youtube.com/",
+        })
+        if r.status_code != 200:
+            return None
+        # Embed page có player response riêng, thử nhiều pattern
+        patterns = [
+            r'"PLAYER_VARS"\s*:\s*(\{.+?\})\s*,\s*"',
+            r'ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;',
+            r'ytInitialPlayerResponse"?\s*[:=]\s*(\{.+?\})\s*[,;]',
+        ]
+        for pat in patterns:
+            m = re.search(pat, r.text, re.DOTALL)
+            if not m:
+                continue
+            depth = 0
+            end = 0
+            for i, ch in enumerate(m.group(1)):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+            if end == 0:
+                continue
+            try:
+                pj = json.loads(m.group(1)[:end])
+                if isinstance(pj, dict) and pj.get("videoDetails"):
+                    return pj
+            except json.JSONDecodeError:
+                continue
+        return None
+    except Exception as e:
+        app.logger.warning("embed_page error: %s", e)
+        return None
+
+
+# ---------- Web context cho Innertube ----------
 _ctx_cache = {"value": None, "ts": 0}
 
 
@@ -134,10 +221,7 @@ def get_web_context(session: requests.Session) -> dict:
         "clientVersion": "2.20241120.01.00",
     }
     try:
-        r = session.get("https://www.youtube.com/",
-                        timeout=10,
-                        headers={"User-Agent": WEB_UA,
-                                 "Accept-Language": "en-US,en;q=0.9"})
+        r = session.get("https://www.youtube.com/", timeout=10)
         m = re.search(r'"visitorData":"([^"]+)"', r.text)
         if m:
             ctx["visitorData"] = m.group(1)
@@ -154,15 +238,13 @@ def get_web_context(session: requests.Session) -> dict:
     return ctx
 
 
-# ---------- InnerTube player ----------
+# ---------- Innertube player (backup cuối) ----------
 def call_player(video_id: str, client: dict, ctx: dict,
                 session: requests.Session) -> dict | None:
     client_ctx = {
         "clientName": client["name"],
         "clientVersion": client["ver"],
-        "hl": "en",
-        "gl": "US",
-        "utcOffsetMinutes": 0,
+        "hl": "en", "gl": "US", "utcOffsetMinutes": 0,
     }
     client_ctx.update(client["extra"])
     if client["need_visitor"] and ctx.get("visitorData"):
@@ -178,7 +260,6 @@ def call_player(video_id: str, client: dict, ctx: dict,
         "contentCheckOk": True,
         "racyCheckOk": True,
     }
-
     headers = {
         "Content-Type": "application/json",
         "User-Agent": client["ua"],
@@ -191,40 +272,21 @@ def call_player(video_id: str, client: dict, ctx: dict,
     }
     if client["need_visitor"] and ctx.get("visitorData"):
         headers["X-Goog-Visitor-Id"] = ctx["visitorData"]
-
     url = ("https://www.youtube.com/youtubei/v1/player"
            f"?key={ctx['apiKey']}&prettyPrint=false")
     try:
         r = session.post(url, json=body, headers=headers, timeout=20)
         if r.status_code != 200:
-            app.logger.warning("client %s -> HTTP %s: %s",
-                               client["name"], r.status_code,
-                               r.text[:200])
+            app.logger.warning("innertube %s HTTP %s",
+                               client["name"], r.status_code)
             return None
         return r.json()
     except Exception as e:
-        app.logger.warning("client %s exception: %s", client["name"], e)
+        app.logger.warning("innertube %s exc: %s", client["name"], e)
         return None
 
 
-def get_player_any(video_id: str, session: requests.Session) -> dict | None:
-    ctx = get_web_context(session)
-    for client in CLIENTS:
-        pj = call_player(video_id, client, ctx, session)
-        if not pj:
-            continue
-        status = (pj.get("playabilityStatus") or {}).get("status")
-        if status == "OK":
-            app.logger.info("client %s OK for %s",
-                            client["name"], video_id)
-            return pj
-        reason = (pj.get("playabilityStatus") or {}).get("reason", status)
-        app.logger.warning("client %s -> status=%s reason=%s",
-                           client["name"], status, reason)
-    return None
-
-
-# ---------- Extract ----------
+# ---------- Extract stream + storyboard từ player JSON ----------
 def extract_stream_url(player_json: dict) -> str | None:
     streaming = player_json.get("streamingData") or {}
     formats = (streaming.get("formats") or []) + \
@@ -271,15 +333,10 @@ def extract_storyboards(player_json: dict) -> list[dict]:
             try:
                 levels.append({
                     "level": i,
-                    "w": int(fields[0]),
-                    "h": int(fields[1]),
-                    "count": int(fields[2]),
-                    "cols": int(fields[3]),
-                    "rows": int(fields[4]),
-                    "interval": int(fields[5]),
-                    "name": fields[6],
-                    "sig": fields[7],
-                    "base": base,
+                    "w": int(fields[0]), "h": int(fields[1]),
+                    "count": int(fields[2]), "cols": int(fields[3]),
+                    "rows": int(fields[4]), "interval": int(fields[5]),
+                    "name": fields[6], "sig": fields[7], "base": base,
                 })
             except Exception:
                 continue
@@ -288,6 +345,72 @@ def extract_storyboards(player_json: dict) -> list[dict]:
         return []
 
 
+# ---------- Tổng hợp: thử nhiều nguồn ----------
+def fetch_video_data(video_id: str) -> dict:
+    """
+    Trả về dict: {ok, source, player_json, stream_url, storyboards,
+                  title, duration}
+    Thứ tự: watch_page → embed_page → innertube
+    """
+    s = new_session()
+
+    def build(pj: dict, source: str) -> dict:
+        details = pj.get("videoDetails") or {}
+        return {
+            "ok": True,
+            "source": source,
+            "player_json": pj,
+            "stream_url": extract_stream_url(pj),
+            "storyboards": extract_storyboards(pj),
+            "title": details.get("title", "Unknown"),
+            "duration": int(details.get("lengthSeconds") or 0),
+        }
+
+    # 1) Watch page HTML — ưu tiên số 1 vì không dùng API
+    pj = scrape_watch_page(video_id, s)
+    if pj:
+        data = build(pj, "watch_page")
+        if data["stream_url"] or data["storyboards"]:
+            return data
+        app.logger.warning("watch_page OK nhưng không có stream/sb")
+
+    # 2) Embed page HTML
+    pj = scrape_embed_page(video_id, s)
+    if pj:
+        data = build(pj, "embed_page")
+        if data["stream_url"] or data["storyboards"]:
+            return data
+        app.logger.warning("embed_page OK nhưng không có stream/sb")
+
+    # 3) Innertube clients
+    ctx = get_web_context(s)
+    for client in CLIENTS:
+        pj = call_player(video_id, client, ctx, s)
+        if not pj:
+            continue
+        status = (pj.get("playabilityStatus") or {}).get("status")
+        # Ngay cả khi status != OK, storyboards vẫn có thể có
+        data = build(pj, f"innertube:{client['name']}")
+        if status == "OK" and (data["stream_url"] or data["storyboards"]):
+            return data
+        if data["storyboards"]:
+            # Có storyboard → dùng được, dù stream bị block
+            data["source"] = f"innertube_sb:{client['name']}"
+            return data
+        reason = (pj.get("playabilityStatus") or {}).get("reason", status)
+        app.logger.warning("innertube %s status=%s reason=%s",
+                           client["name"], status, reason)
+
+    return {
+        "ok": False,
+        "error": ("Không lấy được dữ liệu video từ mọi nguồn "
+                  "(watch_page, embed_page, innertube). "
+                  "Có thể video bị xóa/private hoặc YouTube chặn "
+                  "hoàn toàn IP này."),
+    }
+
+
+# ---------- Storyboard frame ----------
 def storyboard_extract_frame(level: dict, t_seconds: float) -> bytes | None:
     try:
         interval = level["interval"] / 1000.0
@@ -344,8 +467,7 @@ def ffmpeg_extract_frame(stream_url: str, t: float,
         out = os.path.join(tmp, "f.jpg")
         cmd = [
             ff, "-hide_banner", "-loglevel", "error",
-            "-ss", f"{t:.3f}",
-            "-i", stream_url,
+            "-ss", f"{t:.3f}", "-i", stream_url,
             "-frames:v", "1",
             "-vf", "scale=320:240:force_original_aspect_ratio=decrease,"
                    "pad=320:240:(ow-iw)/2:(oh-ih)/2:color=black",
@@ -383,13 +505,11 @@ def index():
 @app.route("/api/_health")
 def health():
     return jsonify({"ok": True, "msg": "Flask reachable",
-                    "path": request.path,
-                    "original": request.environ.get(
-                        "PATH_INFO", "")})
+                    "path": request.path})
 
 
 @app.route("/api/search")
-@app.route("/search")  # alias khi bị strip /api
+@app.route("/search")
 def api_search():
     q = request.args.get("q", "").strip()
     if not q:
@@ -398,9 +518,7 @@ def api_search():
     video_id = get_video_id(q)
     if not video_id:
         try:
-            s = requests.Session()
-            s.headers.update({"User-Agent": WEB_UA,
-                              "Accept-Language": "en-US,en;q=0.9"})
+            s = new_session()
             r = s.get("https://www.youtube.com/results",
                       params={"search_query": q}, timeout=15)
             m = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', r.text)
@@ -412,33 +530,16 @@ def api_search():
             return jsonify({"ok": False,
                             "error": f"Search lỗi: {e}"}), 500
 
-    s = requests.Session()
-    s.headers.update({"User-Agent": WEB_UA,
-                      "Accept-Language": "en-US,en;q=0.9"})
-
-    pj = get_player_any(video_id, s)
-    if pj is None:
+    data = fetch_video_data(video_id)
+    if not data.get("ok"):
         return jsonify({
             "ok": False,
-            "error": ("YouTube từ chối mọi client (WEB, WEB_EMBEDDED, "
-                      "TVHTML5, ANDROID, IOS). IP Vercel có thể đang bị "
-                      "chặn, thử lại sau 1–2 phút."),
+            "error": data.get("error", "Unknown"),
             "video_id": video_id,
         }), 502
 
-    details = pj.get("videoDetails") or {}
-    title = details.get("title", "Unknown")
-    length = int(details.get("lengthSeconds") or 0)
-
-    stream_url = extract_stream_url(pj)
-    sb_levels = extract_storyboards(pj)
-
-    if not stream_url and not sb_levels:
-        return jsonify({
-            "ok": False,
-            "error": "Không có stream URL lẫn storyboard.",
-            "video_id": video_id,
-        }), 502
+    stream_url = data["stream_url"]
+    sb_levels = data["storyboards"]
 
     sb_info = None
     if sb_levels:
@@ -453,7 +554,7 @@ def api_search():
         }
 
     token = make_state({
-        "v": video_id, "t": title, "d": length,
+        "v": video_id, "t": data["title"], "d": data["duration"],
         "s": stream_url or "", "sb": sb_info,
         "ts": int(time.time()),
     })
@@ -461,10 +562,11 @@ def api_search():
     return jsonify({
         "ok": True,
         "video_id": video_id,
-        "title": title,
-        "duration": length,
+        "title": data["title"],
+        "duration": data["duration"],
         "has_stream": bool(stream_url),
         "has_storyboard": bool(sb_info),
+        "source": data["source"],
         "state": token,
     })
 
@@ -487,6 +589,7 @@ def api_frame():
     img_bytes = None
     source = ""
 
+    # Storyboard trước — nhanh, không cần FFmpeg
     if sb_info and sb_info.get("levels"):
         lvls = sb_info["levels"]
         target = next((L for L in lvls
@@ -510,17 +613,12 @@ def api_frame():
     return resp
 
 
-# ---------- Debug ----------
 @app.route("/_routes")
 def _routes():
     return jsonify({
-        "rules": [
-            {"rule": r.rule, "endpoint": r.endpoint,
-             "methods": sorted(r.methods)}
-            for r in app.url_map.iter_rules()
-        ],
+        "rules": [{"rule": r.rule, "endpoint": r.endpoint}
+                  for r in app.url_map.iter_rules()],
         "request_path": request.path,
-        "request_environ_path": request.environ.get("PATH_INFO"),
     })
 
 
