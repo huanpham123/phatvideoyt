@@ -1,6 +1,15 @@
 # api/index.py
-import os, io, re, json, time, base64, hashlib, hmac, traceback
-import subprocess, tempfile
+import os
+import io
+import re
+import json
+import time
+import base64
+import hashlib
+import hmac
+import traceback
+import subprocess
+import tempfile
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -11,13 +20,7 @@ from PIL import Image
 app = Flask(__name__, template_folder="../templates")
 
 
-# ⚠️ ĐỔI THÀNH URL WORKER CỦA BẠN
-WORKER_URL = os.environ.get(
-    "WORKER_URL",
-    "https://yt-relay.YOUR-SUBDOMAIN.workers.dev/?url={}"
-)
-
-
+# ============ PATH NORMALIZE ============
 @app.before_request
 def _normalize_path():
     p = request.path or "/"
@@ -34,8 +37,16 @@ def _handle_exc(e):
                     "error": f"{type(e).__name__}: {str(e)[:300]}"}), 500
 
 
+# ============ CONFIG ============
 SECRET = os.environ.get("STATE_SECRET",
                         "esp32-yt-tft-secret-key-2024").encode()
+
+# ⚠️ Cloudflare Worker URL của bạn
+WORKER_URL = os.environ.get(
+    "WORKER_URL",
+    "https://yt-relay.huankk683.workers.dev/?url={}"
+)
+
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/131.0.0.0 Safari/537.36")
@@ -44,17 +55,17 @@ INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
 CLIENT_VER = "2.20241120.01.00"
 
 
-# ---------- STATE ----------
-def make_state(p):
-    raw = json.dumps(p, separators=(",", ":")).encode()
+# ============ STATE TOKEN ============
+def make_state(payload):
+    raw = json.dumps(payload, separators=(",", ":")).encode()
     sig = hmac.new(SECRET, raw, hashlib.sha256).digest()[:16]
     return base64.urlsafe_b64encode(sig + raw).decode().rstrip("=")
 
 
-def read_state(t):
+def read_state(token):
     try:
-        pad = "=" * (-len(t) % 4)
-        data = base64.urlsafe_b64decode(t + pad)
+        pad = "=" * (-len(token) % 4)
+        data = base64.urlsafe_b64decode(token + pad)
         sig, raw = data[:16], data[16:]
         expect = hmac.new(SECRET, raw, hashlib.sha256).digest()[:16]
         if not hmac.compare_digest(sig, expect):
@@ -64,13 +75,12 @@ def read_state(t):
         return {}
 
 
-# ---------- RELAY FETCH ----------
+# ============ RELAY QUA CLOUDFLARE WORKER ============
 def relay_get(url, timeout=8):
-    """Fetch url via Cloudflare Worker relay."""
     try:
         r = requests.get(WORKER_URL.format(quote(url, safe="")),
-                        timeout=timeout,
-                        headers={"User-Agent": WEB_UA})
+                         timeout=timeout,
+                         headers={"User-Agent": WEB_UA})
         return r
     except Exception as e:
         app.logger.warning("relay_get err: %s", e)
@@ -78,51 +88,55 @@ def relay_get(url, timeout=8):
 
 
 def relay_post(url, body, headers, timeout=10):
-    """POST via Cloudflare Worker relay."""
     try:
         r = requests.post(WORKER_URL.format(quote(url, safe="")),
-                         json=body, headers=headers, timeout=timeout)
+                          json=body, headers=headers, timeout=timeout)
         return r
     except Exception as e:
         app.logger.warning("relay_post err: %s", e)
         return None
 
 
-# ---------- INNERTUBE PLAYER via relay ----------
+# ============ INNERTUBE PLAYER QUA RELAY ============
 def fetch_player_via_relay(vid):
-    """
-    Gọi youtubei/v1/player QUA Cloudflare Worker.
-    Worker IP không bị YouTube chặn → nhận được stream URL thật.
-    """
+    """Gọi youtubei/v1/player qua Worker. Worker IP không bị chặn."""
     url = (f"https://www.youtube.com/youtubei/v1/player"
            f"?key={INNERTUBE_KEY}&prettyPrint=false")
 
     clients = [
-        # WEB client
         {
             "ctx": {"clientName": "WEB", "clientVersion": CLIENT_VER,
                     "hl": "en", "gl": "US"},
             "headers": {"X-YouTube-Client-Name": "1",
                         "X-YouTube-Client-Version": CLIENT_VER},
         },
-        # ANDROID client (hay cho stream URL itag 18/22)
         {
             "ctx": {"clientName": "ANDROID",
                     "clientVersion": "19.29.37",
                     "androidSdkVersion": 32,
-                    "hl": "en", "gl": "US", "osName": "Android",
-                    "osVersion": "12"},
+                    "hl": "en", "gl": "US",
+                    "osName": "Android", "osVersion": "12"},
             "headers": {"X-YouTube-Client-Name": "3",
                         "X-YouTube-Client-Version": "19.29.37"},
         },
-        # IOS client
         {
             "ctx": {"clientName": "IOS", "clientVersion": "19.29.1",
-                    "deviceMake": "Apple", "deviceModel": "iPhone16,2",
-                    "hl": "en", "gl": "US", "osName": "iPhone",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "hl": "en", "gl": "US",
+                    "osName": "iPhone",
                     "osVersion": "17.5.1.21F90"},
             "headers": {"X-YouTube-Client-Name": "5",
                         "X-YouTube-Client-Version": "19.29.1"},
+        },
+        {
+            "ctx": {"clientName": "WEB_EMBEDDED_PLAYER",
+                    "clientVersion": "1.20241120.01.00",
+                    "hl": "en", "gl": "US",
+                    "clientScreen": "EMBED"},
+            "headers": {"X-YouTube-Client-Name": "56",
+                        "X-YouTube-Client-Version":
+                            "1.20241120.01.00"},
         },
     ]
 
@@ -146,6 +160,10 @@ def fetch_player_via_relay(vid):
         }
         r = relay_post(url, body, headers)
         if not r or r.status_code != 200:
+            app.logger.warning(
+                "relay %s HTTP %s",
+                cli["ctx"]["clientName"],
+                r.status_code if r else "None")
             continue
         try:
             j = r.json()
@@ -164,6 +182,12 @@ def fetch_player_via_relay(vid):
                     "stream_url": stream,
                     "storyboards": sb,
                 }
+        else:
+            ps = (j.get("playabilityStatus") or {}).get(
+                "status", "unknown")
+            app.logger.warning(
+                "relay %s player status: %s",
+                cli["ctx"]["clientName"], ps)
     return None
 
 
@@ -173,7 +197,7 @@ def extract_stream_url(pj):
               (st.get("adaptiveFormats") or [])
     if not formats:
         return None
-    # Ưu tiên itag 18 (360p MP4 có audio) → 22 (720p) → 160 (144p)
+    # Ưu tiên itag 18 (360p có audio) → 22 (720p) → thấp nhất
     for it in (18, 22, 160, 133, 134, 135):
         for f in formats:
             try:
@@ -216,7 +240,7 @@ def extract_storyboards(pj):
         return []
 
 
-# ---------- FFMPEG: extract frame từ googlevideo.com ----------
+# ============ FFMPEG EXTRACT FRAME ============
 _ffmpeg_bin = None
 
 
@@ -233,11 +257,7 @@ def ffmpeg_path():
 
 
 def ffmpeg_extract_frame(stream_url, t, quality=12):
-    """
-    Extract 1 frame JPEG 320x240 tại t giây từ stream_url.
-    stream_url là URL googlevideo.com (CDN Google) → thường không bị chặn
-    từ IP Vercel.
-    """
+    """Extract 1 frame JPEG 320x240 từ googlevideo.com tại t giây."""
     ff = ffmpeg_path()
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "f.jpg")
@@ -252,20 +272,21 @@ def ffmpeg_extract_frame(stream_url, t, quality=12):
             "-f", "image2", "-y", out,
         ]
         try:
-            subprocess.run(cmd, timeout=18, stdout=subprocess.DEVNULL,
+            subprocess.run(cmd, timeout=18,
+                           stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE, check=True)
             if os.path.exists(out) and os.path.getsize(out) > 0:
                 with open(out, "rb") as f:
                     return f.read()
         except subprocess.CalledProcessError as e:
             app.logger.warning("ffmpeg err: %s",
-                              (e.stderr or b"")[:200])
+                               (e.stderr or b"")[:200])
         except Exception as e:
             app.logger.warning("ffmpeg exc: %s", e)
     return None
 
 
-# ---------- STORYBOARD frame (backup) ----------
+# ============ STORYBOARD FRAME ============
 def storyboard_extract_frame(level, t_seconds):
     try:
         interval = level["interval"] / 1000.0
@@ -296,7 +317,7 @@ def storyboard_extract_frame(level, t_seconds):
         return None
 
 
-# ---------- THUMBNAIL fallback ----------
+# ============ THUMBNAIL ============
 def fetch_thumbnail_multi(vid):
     urls = {
         "0": f"https://i.ytimg.com/vi/{vid}/0.jpg",
@@ -306,28 +327,29 @@ def fetch_thumbnail_multi(vid):
         "hq": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
     }
     avail = {}
+
     def check(item):
         k, u = item
         try:
             r = requests.head(u, timeout=3,
-                            headers={"User-Agent": WEB_UA})
+                              headers={"User-Agent": WEB_UA})
             if r.status_code == 200:
                 return k, u
         except Exception:
             pass
         return None
+
     with ThreadPoolExecutor(max_workers=len(urls)) as ex:
         for res in ex.map(check, urls.items()):
             if res:
                 avail[res[0]] = res[1]
-    if not avail:
-        return None
-    return avail
+    return avail or None
 
 
 def thumbnail_to_frame(url):
     try:
-        r = requests.get(url, timeout=6, headers={"User-Agent": WEB_UA})
+        r = requests.get(url, timeout=6,
+                         headers={"User-Agent": WEB_UA})
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
         w, h = img.size
@@ -349,7 +371,7 @@ def thumbnail_to_frame(url):
         return None
 
 
-# ---------- TỔNG HỢP ----------
+# ============ TỔNG HỢP ============
 def fetch_video_data(vid):
     # 1) Ưu tiên relay player → stream URL thật
     r = fetch_player_via_relay(vid)
@@ -370,7 +392,7 @@ def fetch_video_data(vid):
             "error": "Worker relay và thumbnail đều fail"}
 
 
-# ---------- ROUTES ----------
+# ============ ROUTES ============
 def get_video_id(text):
     text = text.strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
@@ -390,8 +412,10 @@ def index():
 @app.route("/api/_ping")
 def ping():
     return jsonify({
-        "ok": True, "ts": int(time.time()),
+        "ok": True,
+        "ts": int(time.time()),
         "worker_configured": "YOUR-SUBDOMAIN" not in WORKER_URL,
+        "worker_url": WORKER_URL.split("?")[0],
     })
 
 
@@ -447,7 +471,8 @@ def api_search():
         }
 
     token = make_state({
-        "v": video_id, "t": data.get("title") or "Unknown",
+        "v": video_id,
+        "t": data.get("title") or "Unknown",
         "d": data.get("duration") or 0,
         "s": data.get("stream_url") or "",
         "sb": sb_info,
@@ -463,6 +488,7 @@ def api_search():
         "has_stream": bool(data.get("stream_url")),
         "has_storyboard": bool(sb_info),
         "has_thumbnail": bool(data.get("thumbs")),
+        "thumbnail_count": len(data.get("thumbs") or {}),
         "source": data.get("source"),
         "state": token,
     })
@@ -479,13 +505,14 @@ def api_frame():
 
     payload = read_state(token)
     if not payload:
-        return jsonify({"ok": False, "error": "State không hợp lệ"}), 400
+        return jsonify({"ok": False,
+                        "error": "State không hợp lệ"}), 400
 
     stream_url = payload.get("s") or ""
     sb_info = payload.get("sb")
     thumbs = payload.get("th") or {}
 
-    # 1) STREAM — video thật (ưu tiên số 1)
+    # 1) STREAM — video thật (ưu tiên)
     if stream_url:
         img = ffmpeg_extract_frame(stream_url, t_sec, quality=12)
         if img:
@@ -493,7 +520,7 @@ def api_frame():
             resp.headers["X-Frame-Source"] = "stream"
             resp.headers["Cache-Control"] = "no-store"
             return resp
-        app.logger.warning("stream ffmpeg fail, fallback storyboard")
+        app.logger.warning("stream ffmpeg fail, fallback")
 
     # 2) STORYBOARD
     if sb_info and sb_info.get("levels"):
@@ -507,7 +534,7 @@ def api_frame():
             resp.headers["Cache-Control"] = "no-store"
             return resp
 
-    # 3) THUMBNAIL
+    # 3) THUMBNAIL (fallback cuối)
     if thumbs:
         order = ["0", "1", "2", "3", "hq"]
         avail = [k for k in order if k in thumbs]
